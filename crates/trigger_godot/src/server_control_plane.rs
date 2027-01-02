@@ -192,6 +192,10 @@ impl ServerControlPlane {
         self.active_assignment.as_ref().map(|a| a.match_id.as_str())
     }
 
+    pub fn is_tearing_down(&self) -> bool {
+        self.awaiting_cancel_teardown || self.awaiting_postmatch_teardown
+    }
+
     fn rebuild_connected_account_cache(&mut self) {
         self.connected_account_ids = self.peer_to_account.values().cloned().collect();
     }

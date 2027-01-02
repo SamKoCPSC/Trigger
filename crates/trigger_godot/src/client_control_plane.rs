@@ -425,8 +425,10 @@ impl ClientControlPlane {
                         self.refresh_profile();
 
                         if let Some(pq) = self.pending_queue.take() {
+                            self.mm_slot.cancel();
                             self.send_queue_join(pq.mode_id, &pq.region, &pq.weapon_hash_hex);
                         } else if let Some(server_id) = self.pending_lobby_join.take() {
+                            self.servers_slot.cancel();
                             self.send_lobby_join(&server_id);
                         } else {
                             self.poll_matchmaking_once();
@@ -441,6 +443,7 @@ impl ClientControlPlane {
                 if out.tag == "refresh" || out.tag == "guest_refresh" {
                     self.pending_queue = None;
                     self.pending_lobby_join = None;
+                    self.queue_state = "idle".to_string();
                     if out.transport_ok && matches!(out.status_code, 400 | 401 | 403) {
                         StoredAuthSession::clear_from_disk(&self.auth_cfg_path);
                         self.session = None;
@@ -454,6 +457,7 @@ impl ClientControlPlane {
                     self.auth_feedback = err_msg.clone();
                     self.pending_queue = None;
                     self.pending_lobby_join = None;
+                    self.queue_state = "idle".to_string();
                 }
                 actions.push(ClientControlAction::StatusNotice(err_msg));
             }
@@ -485,10 +489,11 @@ impl ClientControlPlane {
                     self.apply_matchmaking_response(resp, now_ms, &mut actions);
                 }
             } else if out.is_unauthorized() {
-                if out.tag == "mm_join"
-                    && let Some(req) = self.in_flight_queue.take()
-                {
-                    self.pending_queue = Some(req);
+                if out.tag == "mm_join" {
+                    self.queue_state = "idle".to_string();
+                    if let Some(req) = self.in_flight_queue.take() {
+                        self.pending_queue = Some(req);
+                    }
                 }
                 self.try_auto_refresh_session();
             } else {
@@ -550,7 +555,12 @@ impl ClientControlPlane {
         }
 
         // 5. Periodic matchmaking status poll while Queued / Preparing
-        if self.is_searching() && now_ms >= self.next_mm_poll_ms && !self.mm_slot.is_busy() {
+        if self.is_searching()
+            && self.pending_queue.is_none()
+            && !self.auth_slot.is_busy()
+            && now_ms >= self.next_mm_poll_ms
+            && !self.mm_slot.is_busy()
+        {
             self.poll_matchmaking_once();
             self.next_mm_poll_ms = now_ms.saturating_add(MATCHMAKING_POLL_INTERVAL_MS);
         }

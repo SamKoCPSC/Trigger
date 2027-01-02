@@ -35,7 +35,11 @@ pub fn sanitize_backend_url(raw: &str) -> String {
 /// cross the network in plaintext unless guarded or switched to `https://`).
 pub fn is_insecure_non_loopback_http(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_none_or(|p| !p.eq_ignore_ascii_case(b"http://"))
+    {
         return false;
     }
     let rest = &trimmed[7..];

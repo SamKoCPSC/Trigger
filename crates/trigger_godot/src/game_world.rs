@@ -1158,12 +1158,20 @@ impl GameWorld {
                         cfg.public_lobby,
                     )
                 };
-                let expected_weapon_hash = self.weapon_content.sim.content_hash();
-                let now_unix = unix_now_sec();
-                let ticket_ctx = self.control_plane.as_ref().and_then(|cp| {
-                    cp.ticket_validation_context(now_unix, require_ticket, public_lobby)
-                });
-                let res = {
+                let res = if self
+                    .control_plane
+                    .as_ref()
+                    .is_some_and(ServerControlPlane::is_tearing_down)
+                {
+                    HandshakeResult::Rejected {
+                        reason: "Match is closing; returning to lobby.".to_string(),
+                    }
+                } else {
+                    let expected_weapon_hash = self.weapon_content.sim.content_hash();
+                    let now_unix = unix_now_sec();
+                    let ticket_ctx = self.control_plane.as_ref().and_then(|cp| {
+                        cp.ticket_validation_context(now_unix, require_ticket, public_lobby)
+                    });
                     let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
                         return;
                     };
@@ -1213,14 +1221,14 @@ impl GameWorld {
                                 team_id,
                                 is_guest,
                             );
-                            if let Some(old_peer_id) = stale_peer {
-                                self.kick_peer(old_peer_id, "Signed in from another connection.");
-                            }
                             if let Some((kills, deaths, score)) = restored {
                                 self.match_ctrl
                                     .restore_peer_stats(sender_id, kills, deaths, score);
                                 let tr = self.match_ctrl.set_pending_reconnect_slots(pending_slots);
                                 self.handle_match_transition(tr);
+                            }
+                            if let Some(old_peer_id) = stale_peer {
+                                self.kick_peer(old_peer_id, "Signed in from another connection.");
                             }
                         }
 

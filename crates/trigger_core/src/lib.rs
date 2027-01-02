@@ -6803,5 +6803,6 @@ msaa_3d = 16x
         assert!(is_insecure_non_loopback_http("http://play.triggerfps.net"));
         assert!(is_insecure_non_loopback_http("http://127.evil.com:8080"));
         assert!(is_insecure_non_loopback_http("HTTP://play.triggerfps.net"));
+        assert!(!is_insecure_non_loopback_http("éééé"));
     }
 }
