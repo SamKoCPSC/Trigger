@@ -1,10 +1,10 @@
 use crate::{
-    DecodeError, MAX_MAP_ID_BYTES, MAX_TEAMS, MatchOutcome, MatchPhase, MatchStateSnapshot,
-    MovementConfig, PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig, Vec3, WeaponId,
-    is_valid_map_id_token,
+    DecodeError, MAX_JOIN_TICKET_BYTES, MAX_MAP_ID_BYTES, MAX_TEAMS, MatchOutcome, MatchPhase,
+    MatchStateSnapshot, MovementConfig, PeerRole, PlayerInputCmd, ScoreboardEntry, SimConfig,
+    Vec3, WeaponId, is_valid_map_id_token,
 };
 
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 pub const MAX_PACKET_BYTES: usize = 4096;
 pub const MAX_PLAYER_NAME_CHARS: usize = 16;
 pub const MAX_PLAYER_NAME_BYTES: usize = MAX_PLAYER_NAME_CHARS * 4;
@@ -43,6 +43,7 @@ pub enum ClientMessage {
         sim_tick_rate: u16,
         weapon_content_hash: u64,
         player_name: String,
+        join_ticket: String,
     },
     Input {
         client_send_time_ms: u32,
@@ -164,12 +165,14 @@ impl ProtocolCodec {
                 sim_tick_rate,
                 weapon_content_hash,
                 player_name,
+                join_ticket,
             } => {
                 out.push(TAG_CLIENT_HELLO);
                 out.extend_from_slice(&protocol_version.to_le_bytes());
                 out.extend_from_slice(&sim_tick_rate.to_le_bytes());
                 out.extend_from_slice(&weapon_content_hash.to_le_bytes());
                 write_str(&mut out, player_name, MAX_PLAYER_NAME_BYTES);
+                write_str(&mut out, join_ticket, MAX_JOIN_TICKET_BYTES);
             }
             ClientMessage::Input {
                 client_send_time_ms,
@@ -213,11 +216,16 @@ impl ProtocolCodec {
                 let sim_tick_rate = cur.read_u16()?;
                 let weapon_content_hash = cur.read_u64()?;
                 let player_name = cur.read_str(MAX_PLAYER_NAME_BYTES)?;
+                let join_ticket = cur.read_str(MAX_JOIN_TICKET_BYTES)?;
+                if !join_ticket.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(DecodeError::InvalidUtf8);
+                }
                 ClientMessage::Hello {
                     protocol_version,
                     sim_tick_rate,
                     weapon_content_hash,
                     player_name,
+                    join_ticket,
                 }
             }
             TAG_CLIENT_INPUT => {

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{
     BuiltinRules, DEFAULT_MAP_ID, MatchConfig, PeerGuardConfig, REGISTERED_MAPS, find_map,
-    mode_slug, parse_mode_id, sanitize_map_id,
+    mode_slug, parse_mode_id, sanitize_backend_url, sanitize_map_id,
 };
 
 pub const SERVER_CONFIG_VERSION: u32 = 1;
@@ -12,6 +12,8 @@ pub const DEFAULT_SERVER_PORT: u16 = 7777;
 pub const DEFAULT_SERVER_MAX_PLAYERS: u8 = 16;
 pub const MAX_SERVER_NAME_CHARS: usize = 48;
 pub const MAX_PATH_CHARS: usize = 260;
+pub const DEFAULT_RECONNECT_GRACE_SEC: u16 = 30;
+pub const DEFAULT_MATCH_START_DEADLINE_SEC: u16 = 60;
 
 /// Persistent dedicated/listen server configuration (`server.cfg`), merged with CLI overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +27,16 @@ pub struct ServerConfig {
     pub ops_log_path: Option<String>,
     pub auto_record_demos: bool,
     pub demo_dir: String,
+    pub backend_url: Option<String>,
+    pub backend_ca_file: Option<String>,
+    pub public_host: Option<String>,
+    pub public_port: Option<u16>,
+    pub region: String,
+    pub server_id: Option<String>,
+    pub require_ticket: bool,
+    pub public_lobby: bool,
+    pub reconnect_grace_sec: u16,
+    pub match_start_deadline_sec: u16,
 }
 
 impl Default for ServerConfig {
@@ -39,11 +51,25 @@ impl Default for ServerConfig {
             ops_log_path: None,
             auto_record_demos: false,
             demo_dir: "user://demos".to_string(),
+            backend_url: None,
+            backend_ca_file: None,
+            public_host: None,
+            public_port: None,
+            region: "local".to_string(),
+            server_id: None,
+            require_ticket: false,
+            public_lobby: false,
+            reconnect_grace_sec: DEFAULT_RECONNECT_GRACE_SEC,
+            match_start_deadline_sec: DEFAULT_MATCH_START_DEADLINE_SEC,
         }
     }
 }
 
 impl ServerConfig {
+    pub fn effective_public_port(&self) -> u16 {
+        self.public_port.unwrap_or(self.port)
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.server_name = clean_server_name(&self.server_name);
         if self.port == 0 {
@@ -91,12 +117,24 @@ impl ServerConfig {
         self.ops_log_path = self.ops_log_path.and_then(|p| clean_optional_path(&p));
         self.demo_dir = clean_optional_path(&self.demo_dir)
             .unwrap_or_else(|| "user://demos".to_string());
+        self.backend_url = self
+            .backend_url
+            .and_then(|u| clean_optional_backend_url(&u));
+        self.backend_ca_file = self.backend_ca_file.and_then(|p| clean_optional_path(&p));
+        self.public_host = self.public_host.and_then(|h| clean_optional_token(&h, 128));
+        self.public_port = self.public_port.filter(|&p| p >= 1);
+        self.region = clean_optional_token(&self.region, 32)
+            .map(|r| r.to_ascii_lowercase())
+            .unwrap_or_else(|| "local".to_string());
+        self.server_id = self.server_id.and_then(|id| clean_optional_token(&id, 64));
+        self.reconnect_grace_sec = self.reconnect_grace_sec.clamp(0, 300);
+        self.match_start_deadline_sec = self.match_start_deadline_sec.clamp(10, 300);
         self
     }
 
     pub fn to_cfg_string(&self) -> String {
         let s = self.clone().sanitized();
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(768);
         let _ = writeln!(out, "# Trigger Dedicated Server Config v{SERVER_CONFIG_VERSION}");
         let _ = writeln!(out, "[server]");
         let _ = writeln!(out, "version = {SERVER_CONFIG_VERSION}");
@@ -150,6 +188,40 @@ impl ServerConfig {
         );
         let _ = writeln!(out, "auto_record_demos = {}", s.auto_record_demos);
         let _ = writeln!(out, "demo_dir = {}", quote_cfg(&s.demo_dir));
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[control_plane]");
+        let _ = writeln!(
+            out,
+            "backend_url = {}",
+            quote_cfg(s.backend_url.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(
+            out,
+            "backend_ca_file = {}",
+            quote_cfg(s.backend_ca_file.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(
+            out,
+            "public_host = {}",
+            quote_cfg(s.public_host.as_deref().unwrap_or(""))
+        );
+        if let Some(p) = s.public_port {
+            let _ = writeln!(out, "public_port = {p}");
+        }
+        let _ = writeln!(out, "region = {}", quote_cfg(&s.region));
+        let _ = writeln!(
+            out,
+            "server_id = {}",
+            quote_cfg(s.server_id.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(out, "require_ticket = {}", s.require_ticket);
+        let _ = writeln!(out, "public_lobby = {}", s.public_lobby);
+        let _ = writeln!(out, "reconnect_grace_sec = {}", s.reconnect_grace_sec);
+        let _ = writeln!(
+            out,
+            "match_start_deadline_sec = {}",
+            s.match_start_deadline_sec
+        );
         out
     }
 
@@ -311,6 +383,59 @@ impl ServerConfig {
                         cfg.demo_dir = clean;
                     }
                 }
+                ("control_plane", "backend_url") => {
+                    cfg.backend_url = clean_optional_backend_url(&val);
+                }
+                ("control_plane", "backend_ca_file") => {
+                    cfg.backend_ca_file = clean_optional_path(&val);
+                }
+                ("control_plane", "public_host") => {
+                    cfg.public_host = clean_optional_token(&val, 128);
+                }
+                ("control_plane", "public_port") => match val.parse::<u16>() {
+                    Ok(p) if p >= 1 => cfg.public_port = Some(p),
+                    _ => warnings.push(format!(
+                        "[ServerCfg] Line {line_no}: invalid public_port '{val}'; ignoring."
+                    )),
+                },
+                ("control_plane", "region") => {
+                    if let Some(clean) = clean_optional_token(&val, 32) {
+                        cfg.region = clean.to_ascii_lowercase();
+                    }
+                }
+                ("control_plane", "server_id") => {
+                    cfg.server_id = clean_optional_token(&val, 64);
+                }
+                ("control_plane", "require_ticket") => match parse_bool(&val) {
+                    Some(b) => cfg.require_ticket = b,
+                    None => warnings.push(format!(
+                        "[ServerCfg] Line {line_no}: invalid boolean '{val}' for require_ticket."
+                    )),
+                },
+                ("control_plane", "public_lobby") => match parse_bool(&val) {
+                    Some(b) => cfg.public_lobby = b,
+                    None => warnings.push(format!(
+                        "[ServerCfg] Line {line_no}: invalid boolean '{val}' for public_lobby."
+                    )),
+                },
+                ("control_plane", "reconnect_grace_sec") => parse_clamped(
+                    line_no,
+                    "reconnect_grace_sec",
+                    &val,
+                    0,
+                    300,
+                    &mut cfg.reconnect_grace_sec,
+                    &mut warnings,
+                ),
+                ("control_plane", "match_start_deadline_sec") => parse_clamped(
+                    line_no,
+                    "match_start_deadline_sec",
+                    &val,
+                    10,
+                    300,
+                    &mut cfg.match_start_deadline_sec,
+                    &mut warnings,
+                ),
                 _ => warnings.push(format!(
                     "[ServerCfg] Line {line_no}: unrecognized key '{section}.{key}'."
                 )),
@@ -329,6 +454,14 @@ impl ServerConfig {
         let mut warnings = self.match_config.apply_cli_args(&owned);
 
         for arg in &owned {
+            if arg == "--require-ticket" {
+                self.require_ticket = true;
+                continue;
+            }
+            if arg == "--public-lobby" {
+                self.public_lobby = true;
+                continue;
+            }
             let Some((flag, val)) = arg.split_once('=') else {
                 continue;
             };
@@ -380,6 +513,53 @@ impl ServerConfig {
                         "[ServerCfg] Invalid {arg}; expected true/false."
                     )),
                 },
+                "--backend-url" => {
+                    self.backend_url = clean_optional_backend_url(val);
+                }
+                "--backend-ca-file" => {
+                    self.backend_ca_file = clean_optional_path(val);
+                }
+                "--public-host" => {
+                    self.public_host = clean_optional_token(val, 128);
+                }
+                "--public-port" => match val.parse::<u16>() {
+                    Ok(p) if p >= 1 => self.public_port = Some(p),
+                    _ => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; expected 1..=65535."
+                    )),
+                },
+                "--region" => {
+                    if let Some(clean) = clean_optional_token(val, 32) {
+                        self.region = clean.to_ascii_lowercase();
+                    }
+                }
+                "--server-id" => {
+                    self.server_id = clean_optional_token(val, 64);
+                }
+                "--require-ticket" => match parse_bool(val) {
+                    Some(b) => self.require_ticket = b,
+                    None => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; expected true/false."
+                    )),
+                },
+                "--public-lobby" => match parse_bool(val) {
+                    Some(b) => self.public_lobby = b,
+                    None => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; expected true/false."
+                    )),
+                },
+                "--reconnect-grace-sec" => match val.parse::<u16>() {
+                    Ok(v) if v <= 300 => self.reconnect_grace_sec = v,
+                    _ => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; expected 0..=300."
+                    )),
+                },
+                "--match-start-deadline-sec" => match val.parse::<u16>() {
+                    Ok(v) if (10..=300).contains(&v) => self.match_start_deadline_sec = v,
+                    _ => warnings.push(format!(
+                        "[ServerCfg] Invalid {arg}; expected 10..=300."
+                    )),
+                },
                 _ => {}
             }
         }
@@ -387,6 +567,28 @@ impl ServerConfig {
         *self = self.clone().sanitized();
         warnings
     }
+}
+
+/// Reads a secret from `file_env_var` (if set, trimming trailing `\r\n`) or falls back to `env_var`.
+pub fn load_secret_env_or_file(
+    env_var: &str,
+    file_env_var: &str,
+) -> Result<Option<String>, String> {
+    if let Ok(path) = std::env::var(file_env_var) {
+        let trimmed_path = path.trim();
+        if !trimmed_path.is_empty() {
+            let content = std::fs::read_to_string(trimmed_path).map_err(|e| {
+                format!("Failed to read secret file from {file_env_var}='{trimmed_path}': {e}")
+            })?;
+            let secret = content.trim_end_matches(&['\r', '\n'][..]).to_string();
+            return Ok((!secret.is_empty()).then_some(secret));
+        }
+    }
+    if let Ok(val) = std::env::var(env_var) {
+        let secret = val.trim_end_matches(&['\r', '\n'][..]).to_string();
+        return Ok((!secret.is_empty()).then_some(secret));
+    }
+    Ok(None)
 }
 
 pub fn parse_server_config_path_cli_arg<I, S>(args: I) -> Option<String>
@@ -476,6 +678,7 @@ pub enum AdminCommand {
     DemoStart { path: Option<String> },
     DemoStop,
     DemoStatus,
+    Drain,
     Quit,
 }
 
@@ -492,6 +695,7 @@ impl AdminCommand {
             "status" => Ok(Self::Status),
             "start" | "forcestart" => Ok(Self::Start),
             "restart" => Ok(Self::Restart),
+            "drain" => Ok(Self::Drain),
             "quit" | "shutdown" | "exit" => Ok(Self::Quit),
             "map" => {
                 let valid_pipe = REGISTERED_MAPS
@@ -626,7 +830,7 @@ impl AdminCommand {
     }
 
     pub fn help_text() -> &'static str {
-        "Commands: help | status | kick <peer_id> [reason] | start | restart | map <id> | mode <ffa|tdm|control> | set <rule> <val> | demo <start [path]|stop|status> | quit"
+        "Commands: help | status | kick <peer_id> [reason] | start | restart | map <id> | mode <ffa|tdm|control> | set <rule> <val> | demo <start [path]|stop|status> | drain | quit"
     }
 }
 
@@ -826,6 +1030,28 @@ fn clean_server_name(raw: &str) -> String {
 fn clean_optional_path(raw: &str) -> Option<String> {
     let cleaned = sanitize_trimmed(raw, MAX_PATH_CHARS);
     (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn clean_optional_token(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(max_chars)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn clean_optional_backend_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(sanitize_backend_url(trimmed))
+    } else {
+        None
+    }
 }
 
 fn quote_cfg(raw: &str) -> String {
