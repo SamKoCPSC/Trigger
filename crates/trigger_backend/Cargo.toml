@@ -1,0 +1,15 @@
+[package]
+name = "trigger_backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trigger_core = { path = "../trigger_core" }
+argon2 = "0.5"
+ctrlc = { version = "3", features = ["termination"] }
+getrandom = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
