@@ -11,11 +11,13 @@ use godot::classes::input::MouseMode;
 use godot::classes::{
     Button, CanvasLayer, CenterContainer, ColorRect, Control, GridContainer, HBoxContainer,
     ICanvasLayer, Input, InputEvent, InputEventKey, InputEventMouseButton, Label, MarginContainer,
-    PanelContainer, VBoxContainer,
+    Node, PanelContainer, Time, VBoxContainer,
 };
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
+use serde_json::json;
 
+use crate::client_control_plane::{ClientControlAction, ClientControlPlane};
 use crate::game_world::GameWorld;
 use crate::menu_shell::{CrosshairWidget, MenuShell, make_panel_style, parse_port_str};
 use crate::network_manager::NetworkManager;
@@ -334,6 +336,7 @@ pub struct HudController {
 
     router: UiRouter,
     menu_shell: Option<MenuShell>,
+    control_plane: Option<ClientControlPlane>,
 
     hud_root: Option<Gd<Control>>,
     crosshair: Option<CrosshairWidget>,
@@ -393,6 +396,7 @@ impl ICanvasLayer for HudController {
             world: OnReady::from_node("../GameWorld"),
             router: UiRouter::new(),
             menu_shell: None,
+            control_plane: None,
             hud_root: None,
             crosshair: None,
             hitmarker: None,
@@ -447,14 +451,27 @@ impl ICanvasLayer for HudController {
         if let Some(dmg) = &mut self.damage_indicator {
             dmg.update(dt, self.local_hud_pos, self.local_hud_yaw);
         }
+        let now_ms = Time::singleton().get_ticks_msec();
+        let actions = if let Some(cp) = &mut self.control_plane {
+            cp.step(now_ms)
+        } else {
+            Vec::new()
+        };
+        if !actions.is_empty() {
+            self.handle_control_plane_actions(actions);
+        }
     }
 
     fn ready(&mut self) {
         self.has_3d_backdrop = self.world.bind().has_menu_backdrop_scene();
-        let (initial_map_id, initial_mode_id) = {
+        let (initial_map_id, initial_mode_id, is_dedicated) = {
             let net = self.net.bind();
             let srv = net.server_config();
-            (srv.map_id.clone(), srv.match_config.mode_id)
+            (
+                srv.map_id.clone(),
+                srv.match_config.mode_id,
+                net.is_dedicated_server(),
+            )
         };
         self.router.select_map(&initial_map_id);
         self.router.select_mode(initial_mode_id);
@@ -475,6 +492,35 @@ impl ICanvasLayer for HudController {
         );
         self.menu_shell = Some(shell);
 
+        if !is_dedicated {
+            let (backend_url, ca_file, auth_cfg_path) = {
+                let s = self.settings.bind();
+                let cfg_path = s.get_config_path().to_string();
+                let derived_auth = if cfg_path == "user://settings.cfg" {
+                    None
+                } else {
+                    let p = std::path::Path::new(&cfg_path);
+                    let sibling = p
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join("auth.cfg");
+                    Some(sibling.to_string_lossy().to_string())
+                };
+                (
+                    s.effective_backend_url(),
+                    s.backend_ca_file().map(str::to_string),
+                    derived_auth,
+                )
+            };
+            let mut node_self = me.clone().upcast::<Node>();
+            self.control_plane = Some(ClientControlPlane::attach(
+                &mut node_self,
+                backend_url,
+                ca_file.as_deref(),
+                auth_cfg_path,
+            ));
+        }
+
         let store = self.settings.clone();
         store
             .signals()
@@ -482,6 +528,7 @@ impl ICanvasLayer for HudController {
             .connect_other(&me, Self::apply_settings_to_hud);
 
         self.apply_settings_to_hud();
+        self.sync_control_plane_ui();
         self.sync_router_views();
     }
 
@@ -827,9 +874,279 @@ impl HudController {
             .as_ref()
             .is_some_and(|d| d.root.is_visible())
     }
+
+    // --- Control Plane (Auth, Matchmaking, Rejoin, Server Browser) ---
+
+    #[func]
+    pub fn open_auth_modal(&mut self, register_mode: bool) {
+        let backend_url = self
+            .control_plane
+            .as_ref()
+            .map(|c| c.backend_url().to_string())
+            .unwrap_or_else(|| self.settings.bind().effective_backend_url());
+        if let Some(shell) = &mut self.menu_shell {
+            shell.open_auth_modal(register_mode, &backend_url);
+        }
+    }
+
+    #[func]
+    pub fn close_auth_modal(&mut self) {
+        if let Some(shell) = &mut self.menu_shell {
+            shell.close_auth_modal();
+        }
+    }
+
+    #[func]
+    pub fn submit_auth_modal(&mut self) {
+        let Some((is_register, username, password, display_name, allow_insecure)) =
+            self.menu_shell.as_ref().map(MenuShell::auth_modal_inputs)
+        else {
+            return;
+        };
+        if is_register {
+            self.auth_register(
+                GString::from(username.as_str()),
+                GString::from(password.as_str()),
+                GString::from(display_name.as_str()),
+                allow_insecure,
+            );
+        } else {
+            self.auth_login(
+                GString::from(username.as_str()),
+                GString::from(password.as_str()),
+                allow_insecure,
+            );
+        }
+    }
+
+    #[func]
+    pub fn auth_register(
+        &mut self,
+        username: GString,
+        password: GString,
+        display_name: GString,
+        allow_insecure_http: bool,
+    ) {
+        if let Some(cp) = &mut self.control_plane {
+            let _ = cp.register(
+                &username.to_string(),
+                &password.to_string(),
+                &display_name.to_string(),
+                allow_insecure_http,
+            );
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn auth_login(
+        &mut self,
+        username: GString,
+        password: GString,
+        allow_insecure_http: bool,
+    ) {
+        if let Some(cp) = &mut self.control_plane {
+            let _ = cp.login(
+                &username.to_string(),
+                &password.to_string(),
+                allow_insecure_http,
+            );
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn auth_play_guest(&mut self, display_name: GString) {
+        let mut name = display_name.to_string();
+        if name.trim().is_empty() {
+            name = self.settings.bind().get_player_name().to_string();
+        }
+        if let Some(cp) = &mut self.control_plane {
+            let _ = cp.play_as_guest(&name);
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn auth_sign_out(&mut self, all_sessions: bool) {
+        if let Some(cp) = &mut self.control_plane {
+            cp.sign_out(all_sessions);
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn auth_refresh_profile(&mut self) {
+        if let Some(cp) = &mut self.control_plane {
+            cp.refresh_profile();
+            cp.poll_matchmaking_once();
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn mm_toggle_search(&mut self) {
+        let searching = self
+            .control_plane
+            .as_ref()
+            .is_some_and(ClientControlPlane::is_searching);
+        if searching {
+            self.mm_cancel_search();
+        } else {
+            let mode_id = self.get_selected_mode_id();
+            let region = self
+                .menu_shell
+                .as_ref()
+                .map(MenuShell::mm_region_text)
+                .unwrap_or_else(|| "local".to_string());
+            self.mm_find_match(mode_id, GString::from(region.as_str()));
+        }
+    }
+
+    #[func]
+    pub fn mm_find_match(&mut self, mode_id: i32, region: GString) {
+        let Ok(mode_u8) = u8::try_from(mode_id) else {
+            return;
+        };
+        let weapon_hash_hex = self.world.bind().get_weapon_content_hash_hex().to_string();
+        let fallback_name = self.settings.bind().get_player_name().to_string();
+        let reg_str = region.to_string();
+        let reg_clean = if reg_str.trim().is_empty() {
+            "local"
+        } else {
+            reg_str.trim()
+        };
+        if let Some(cp) = &mut self.control_plane {
+            cp.find_match(mode_u8, reg_clean, &weapon_hash_hex, &fallback_name);
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn mm_cancel_search(&mut self) {
+        if let Some(cp) = &mut self.control_plane {
+            cp.cancel_matchmaking();
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn mm_rejoin_match(&mut self) {
+        let action = self
+            .control_plane
+            .as_mut()
+            .and_then(ClientControlPlane::trigger_rejoin);
+        if let Some(act) = action {
+            self.handle_control_plane_actions(vec![act]);
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn servers_refresh(&mut self) {
+        if let Some(cp) = &mut self.control_plane {
+            cp.refresh_servers();
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn servers_join(&mut self, server_id: GString) {
+        let fallback_name = self.settings.bind().get_player_name().to_string();
+        let action = self
+            .control_plane
+            .as_mut()
+            .and_then(|cp| cp.join_browser_server(&server_id.to_string(), &fallback_name));
+        if let Some(act) = action {
+            self.handle_control_plane_actions(vec![act]);
+        }
+        self.sync_control_plane_ui();
+    }
+
+    #[func]
+    pub fn get_control_plane_state(&self) -> GString {
+        let Some(cp) = &self.control_plane else {
+            return GString::from("{}");
+        };
+        let state = json!({
+            "backend_url": cp.backend_url(),
+            "signed_in": cp.session().is_some(),
+            "account_id": cp.session().map(|s| s.account_id.as_str()).unwrap_or(""),
+            "username": cp.session().map(|s| s.username.as_str()).unwrap_or(""),
+            "display_name": cp.session().map(|s| s.display_name.as_str()).unwrap_or(""),
+            "is_guest": cp.session().is_some_and(|s| s.is_guest),
+            "profile": cp.profile().map(|p| json!({
+                "wins": p.wins,
+                "losses": p.losses,
+                "abandons": p.abandons,
+                "kills": p.kills,
+                "deaths": p.deaths,
+                "matches_played": p.matches_played,
+            })),
+            "queue_state": cp.queue_state(),
+            "queue_status": cp.queue_status_text(),
+            "auth_feedback": cp.auth_feedback(),
+            "rejoin_available": cp.rejoin_offer().is_some(),
+            "rejoin_match_id": cp.rejoin_offer().map(|r| r.match_id.as_str()).unwrap_or(""),
+            "server_count": cp.servers().len(),
+            "server_browser_status": cp.server_browser_status(),
+        });
+        GString::from(state.to_string().as_str())
+    }
 }
 
 impl HudController {
+    fn handle_control_plane_actions(&mut self, actions: Vec<ClientControlAction>) {
+        let mut need_ui_sync = false;
+        for action in actions {
+            match action {
+                ClientControlAction::ConnectWithTicket {
+                    host,
+                    port,
+                    join_ticket,
+                    target_label,
+                } => {
+                    if let Some(sess) = self.control_plane.as_ref().and_then(|c| c.session()) {
+                        self.net
+                            .bind_mut()
+                            .set_player_name(GString::from(sess.display_name.as_str()));
+                    }
+                    self.begin_connecting(
+                        &target_label,
+                        &format!("Connecting to {target_label}..."),
+                    );
+                    self.net.clone().call_deferred(
+                        "join_server_with_ticket",
+                        &[
+                            GString::from(host.as_str()).to_variant(),
+                            i32::from(port).to_variant(),
+                            GString::from(join_ticket.as_str()).to_variant(),
+                        ],
+                    );
+                    need_ui_sync = true;
+                }
+                ClientControlAction::StatusNotice(msg) => {
+                    self.set_lobby_status(&msg);
+                    need_ui_sync = true;
+                }
+                ClientControlAction::UiDirty => {
+                    need_ui_sync = true;
+                }
+            }
+        }
+        if need_ui_sync {
+            self.sync_control_plane_ui();
+        }
+    }
+
+    fn sync_control_plane_ui(&mut self) {
+        let local_hash = self.world.bind().get_weapon_content_hash_hex().to_string();
+        let me = self.to_gd();
+        if let (Some(cp), Some(shell)) = (&self.control_plane, &mut self.menu_shell) {
+            shell.sync_control_plane(cp, &local_hash, me);
+        }
+    }
+
     pub fn trigger_hitmarker(&mut self, is_headshot: bool, is_kill: bool) {
         if let Some(hm) = &mut self.hitmarker {
             hm.trigger(is_headshot, is_kill);
@@ -865,6 +1182,10 @@ impl HudController {
         self.is_client_session = false;
         self.reset_match_hud_state();
         self.router.on_session_ended(status);
+        if let Some(cp) = &mut self.control_plane {
+            cp.on_returned_to_menu();
+        }
+        self.sync_control_plane_ui();
         self.sync_router_views();
     }
 
@@ -960,7 +1281,10 @@ impl HudController {
     }
 
     fn apply_settings_to_hud(&mut self) {
-        let cfg = self.settings.bind().current().clone();
+        let (cfg, effective_backend_url) = {
+            let s = self.settings.bind();
+            (s.current().clone(), s.effective_backend_url())
+        };
         let active_name = self.net.bind().local_player_name().to_string();
         self.show_speedometer = cfg.show_speedometer;
         self.ability_key_label = cfg
@@ -987,9 +1311,13 @@ impl HudController {
         {
             lbl.set_visible(false);
         }
+        if let Some(cp) = &mut self.control_plane {
+            cp.set_backend_url(effective_backend_url);
+        }
         if let Some(shell) = &mut self.menu_shell {
             shell.sync_from_saved_settings(&cfg, &active_name);
         }
+        self.sync_control_plane_ui();
     }
 
     pub fn is_capturing_gameplay_input(&self) -> bool {
