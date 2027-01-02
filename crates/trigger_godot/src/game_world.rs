@@ -1883,8 +1883,10 @@ impl GameWorld {
                         self.handle_match_transition(tr);
                     }
                     ControlPlaneAction::ShutdownAfterDrain => {
-                        godot_print!("[ControlPlane] Drain complete — shutting down cleanly.");
-                        self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                        if self.pending_shutdown_ticks.is_none() {
+                            godot_print!("[ControlPlane] Drain complete — shutting down cleanly.");
+                            self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                        }
                     }
                 }
             }

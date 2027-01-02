@@ -577,6 +577,7 @@ impl ClientControlPlane {
         now_ms: u64,
         actions: &mut Vec<ClientControlAction>,
     ) {
+        let was_searching = self.is_searching();
         self.queue_state = resp.state.clone();
         match resp.state.as_str() {
             "queued" => {
@@ -609,21 +610,36 @@ impl ClientControlPlane {
             }
             "in_match_rejoin" => {
                 self.queue_state = "idle".to_string();
-                self.queue_status_text.clear();
-                if let (Some(mid), Some(host), Some(port), Some(map_id), Some(ticket)) = (
-                    resp.match_id,
-                    resp.public_host,
-                    resp.public_port,
-                    resp.map_id,
-                    resp.join_ticket,
-                ) {
-                    self.rejoin_offer = Some(RejoinOffer {
-                        match_id: mid,
-                        public_host: host,
-                        public_port: port,
-                        map_id,
-                        join_ticket: ticket,
-                    });
+                if was_searching {
+                    self.rejoin_offer = None;
+                    self.queue_status_text = "Match ready — connecting...".to_string();
+                    if let (Some(host), Some(port), Some(ticket)) =
+                        (resp.public_host, resp.public_port, resp.join_ticket)
+                    {
+                        actions.push(ClientControlAction::ConnectWithTicket {
+                            host: host.clone(),
+                            port,
+                            join_ticket: ticket,
+                            target_label: format!("{host}:{port}"),
+                        });
+                    }
+                } else {
+                    self.queue_status_text.clear();
+                    if let (Some(mid), Some(host), Some(port), Some(map_id), Some(ticket)) = (
+                        resp.match_id,
+                        resp.public_host,
+                        resp.public_port,
+                        resp.map_id,
+                        resp.join_ticket,
+                    ) {
+                        self.rejoin_offer = Some(RejoinOffer {
+                            match_id: mid,
+                            public_host: host,
+                            public_port: port,
+                            map_id,
+                            join_ticket: ticket,
+                        });
+                    }
                 }
             }
             _ => {
@@ -646,15 +662,19 @@ impl ClientControlPlane {
         })
         .to_string();
         let url = format!("{}/api/v1/matchmaking/queue", self.backend_url);
+        self.mm_slot.cancel();
         self.queue_state = "queued".to_string();
         self.queue_status_text = "Joining matchmaking queue...".to_string();
-        let _ = self.mm_slot.send(
+        if let Err(err) = self.mm_slot.send(
             "mm_join",
             HttpMethod::POST,
             &url,
             &[("Authorization", &bearer)],
             &body,
-        );
+        ) {
+            self.queue_state = "idle".to_string();
+            self.queue_status_text = format!("Matchmaking error: {err}");
+        }
     }
 
     fn send_lobby_join(&mut self, server_id: &str) {
@@ -663,14 +683,17 @@ impl ClientControlPlane {
         };
         let bearer = format!("Bearer {}", sess.access_token);
         let url = format!("{}/api/v1/servers/{server_id}/join", self.backend_url);
+        self.servers_slot.cancel();
         self.server_browser_status = format!("Requesting lobby ticket for {server_id}...");
-        let _ = self.servers_slot.send(
+        if let Err(err) = self.servers_slot.send(
             "server_join",
             HttpMethod::POST,
             &url,
             &[("Authorization", &bearer)],
             "",
-        );
+        ) {
+            self.server_browser_status = format!("Lobby join error: {err}");
+        }
     }
 
     fn try_auto_refresh_session(&mut self) {

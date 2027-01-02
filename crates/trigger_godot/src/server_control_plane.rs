@@ -86,6 +86,7 @@ pub struct ServerControlPlane {
     server_token: Option<String>,
     pool_status: ServerPoolStatus,
     draining_requested: bool,
+    drain_shutdown_emitted: bool,
     reconnect_grace_sec: u64,
     match_start_deadline_sec: u64,
     active_assignment: Option<ActiveServerAssignment>,
@@ -165,6 +166,7 @@ impl ServerControlPlane {
             server_token: None,
             pool_status: ServerPoolStatus::Idle,
             draining_requested: false,
+            drain_shutdown_emitted: false,
             reconnect_grace_sec: u64::from(cfg.reconnect_grace_sec),
             match_start_deadline_sec: u64::from(cfg.match_start_deadline_sec),
             active_assignment: None,
@@ -560,10 +562,12 @@ impl ServerControlPlane {
         }
 
         if self.draining_requested
+            && !self.drain_shutdown_emitted
             && self.active_assignment.is_none()
             && player_count == 0
             && self.pending_result.is_none()
         {
+            self.drain_shutdown_emitted = true;
             actions.push(ControlPlaneAction::ShutdownAfterDrain);
         }
 

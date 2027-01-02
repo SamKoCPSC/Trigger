@@ -1373,14 +1373,22 @@ fn build_home_screen(
 }
 
 fn build_auth_modal(parent: &mut Gd<Control>, hud: Gd<HudController>) -> AuthModal {
-    let (mut root, mut center) = build_backdrop_root(parent, 0.72, false);
+    let (mut root, mut center) = build_backdrop_root(parent, 0.86, false);
     root.set_visible(false);
-    let mut vbox = make_card(
-        &mut center,
-        440.0,
-        Color::from_rgba(0.32, 0.88, 1.0, 0.82),
-        22,
-    );
+    let mut modal_style = make_panel_style(Color::from_rgba(0.32, 0.88, 1.0, 0.85));
+    modal_style.set_bg_color(Color::from_rgba(0.05, 0.08, 0.13, 0.98));
+    let mut panel = PanelContainer::new_alloc();
+    panel.add_theme_stylebox_override("panel", &modal_style);
+    panel.set_custom_minimum_size(Vector2::new(440.0, 0.0));
+    let mut margin = MarginContainer::new_alloc();
+    for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+        margin.add_theme_constant_override(side, 22);
+    }
+    let mut vbox = VBoxContainer::new_alloc();
+    vbox.add_theme_constant_override("separation", 12);
+    margin.add_child(&vbox);
+    panel.add_child(&margin);
+    center.add_child(&panel);
 
     vbox.add_child(&make_label(
         "ACCOUNT  —  CONTROL PLANE",

@@ -45,6 +45,7 @@ struct ActivePlayerSlot {
     protocol_version: u16,
     weapon_content_hash_hex: String,
     last_poll_unix: u64,
+    matched_delivered: bool,
 }
 
 impl ActivePlayerSlot {
@@ -563,6 +564,7 @@ impl<S: StatsStore> MatchmakerService<S> {
                     protocol_version: q.protocol_version,
                     weapon_content_hash_hex: q.weapon_content_hash_hex.clone(),
                     last_poll_unix: q.last_poll_unix,
+                    matched_delivered: false,
                 });
                 consumed_accounts.push(q.account_id.clone());
                 st.account_to_match
@@ -664,9 +666,10 @@ impl<S: StatsStore> MatchmakerService<S> {
                 join_ticket: None,
             })),
             ActiveMatchPhase::Reserved | ActiveMatchPhase::InMatch => {
-                let state = if m.phase == ActiveMatchPhase::InMatch {
+                let state = if m.phase == ActiveMatchPhase::InMatch && slot.matched_delivered {
                     QueueState::InMatchRejoin
                 } else {
+                    slot.matched_delivered = true;
                     QueueState::Matched
                 };
                 let ticket_id = format!(

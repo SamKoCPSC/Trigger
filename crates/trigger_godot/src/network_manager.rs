@@ -334,7 +334,16 @@ impl NetworkManager {
             return Error::ERR_UNCONFIGURED;
         };
 
-        let max_clients = i32::from(self.server_config.max_players.max(1));
+        // Keep transport headroom above logical `max_players` so `PeerGuard::handle_hello` remains
+        // the authoritative capacity gate — allowing full servers to reject overflow with a clean
+        // `Welcome(accepted=false)` and admit duplicate-account ticket reconnects to kick stale peers.
+        let max_clients = i32::from(
+            self.server_config
+                .max_players
+                .max(1)
+                .saturating_add(4)
+                .min(64),
+        );
         let mut peer = ENetMultiplayerPeer::new_gd();
         let err = peer
             .create_server_ex(port)

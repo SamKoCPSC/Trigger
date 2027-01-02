@@ -337,6 +337,7 @@ pub struct HudController {
     router: UiRouter,
     menu_shell: Option<MenuShell>,
     control_plane: Option<ClientControlPlane>,
+    local_weapon_hash_hex: String,
 
     hud_root: Option<Gd<Control>>,
     crosshair: Option<CrosshairWidget>,
@@ -397,6 +398,7 @@ impl ICanvasLayer for HudController {
             router: UiRouter::new(),
             menu_shell: None,
             control_plane: None,
+            local_weapon_hash_hex: String::new(),
             hud_root: None,
             crosshair: None,
             hitmarker: None,
@@ -463,7 +465,11 @@ impl ICanvasLayer for HudController {
     }
 
     fn ready(&mut self) {
-        self.has_3d_backdrop = self.world.bind().has_menu_backdrop_scene();
+        {
+            let world = self.world.bind();
+            self.has_3d_backdrop = world.has_menu_backdrop_scene();
+            self.local_weapon_hash_hex = world.get_weapon_content_hash_hex().to_string();
+        }
         let (initial_map_id, initial_mode_id, is_dedicated) = {
             let net = self.net.bind();
             let srv = net.server_config();
@@ -1008,7 +1014,7 @@ impl HudController {
         let Ok(mode_u8) = u8::try_from(mode_id) else {
             return;
         };
-        let weapon_hash_hex = self.world.bind().get_weapon_content_hash_hex().to_string();
+        let weapon_hash_hex = self.local_weapon_hash_hex.clone();
         let fallback_name = self.settings.bind().get_player_name().to_string();
         let reg_str = region.to_string();
         let reg_clean = if reg_str.trim().is_empty() {
@@ -1140,10 +1146,9 @@ impl HudController {
     }
 
     fn sync_control_plane_ui(&mut self) {
-        let local_hash = self.world.bind().get_weapon_content_hash_hex().to_string();
         let me = self.to_gd();
         if let (Some(cp), Some(shell)) = (&self.control_plane, &mut self.menu_shell) {
-            shell.sync_control_plane(cp, &local_hash, me);
+            shell.sync_control_plane(cp, &self.local_weapon_hash_hex, me);
         }
     }
 
