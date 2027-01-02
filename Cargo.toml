@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/trigger_core",
     "crates/trigger_content",
+    "crates/trigger_backend",
     "crates/trigger_godot",
 ]
 

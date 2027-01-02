@@ -795,6 +795,7 @@ pub struct UserSettings {
     pub crosshair: CrosshairConfig,
     pub last_server_ip: String,
     pub last_server_port: u16,
+    pub backend_url: String,
     pub show_netgraph_on_join: bool,
     pub show_speedometer: bool,
     pub audio: AudioConfig,
@@ -821,6 +822,7 @@ impl Default for UserSettings {
             crosshair: CrosshairConfig::default(),
             last_server_ip: "127.0.0.1".to_string(),
             last_server_port: 7777,
+            backend_url: crate::default_backend_url(),
             show_netgraph_on_join: false,
             show_speedometer: true,
             audio: AudioConfig::default(),
@@ -875,12 +877,13 @@ impl UserSettings {
         if self.last_server_port == 0 {
             self.last_server_port = 7777;
         }
+        self.backend_url = crate::sanitize_backend_url(&self.backend_url);
         self
     }
 
     pub fn to_cfg_string(&self) -> String {
         let s = self.clone().sanitized();
-        let mut out = String::with_capacity(720);
+        let mut out = String::with_capacity(768);
         let _ = writeln!(out, "# Trigger user configuration");
         let _ = writeln!(out, "version = {SETTINGS_VERSION}");
         let _ = writeln!(out);
@@ -920,6 +923,7 @@ impl UserSettings {
         let _ = writeln!(out, "[network]");
         let _ = writeln!(out, "last_server_ip = {}", s.last_server_ip);
         let _ = writeln!(out, "last_server_port = {}", s.last_server_port);
+        let _ = writeln!(out, "backend_url = {}", s.backend_url);
         let _ = writeln!(out, "show_netgraph_on_join = {}", s.show_netgraph_on_join);
         let _ = writeln!(out, "show_speedometer = {}", s.show_speedometer);
         let _ = writeln!(out);
@@ -1183,6 +1187,16 @@ impl UserSettings {
                             "[Settings] Line {line_no}: invalid last_server_port '{val}'."
                         )),
                     },
+                    "backend_url" => {
+                        let trimmed = val.trim();
+                        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                            settings.backend_url = crate::sanitize_backend_url(trimmed);
+                        } else {
+                            warnings.push(format!(
+                                "[Settings] Line {line_no}: invalid backend_url '{val}'; keeping default."
+                            ));
+                        }
+                    }
                     "show_netgraph_on_join" => parse_bool_field(
                         val,
                         &mut settings.show_netgraph_on_join,
@@ -1229,9 +1243,39 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_nonempty_cli_flag(args, "--settings-path=")
+}
+
+pub fn parse_backend_url_cli_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_nonempty_cli_flag(args, "--backend-url=").and_then(|v| {
+        if v.starts_with("http://") || v.starts_with("https://") {
+            Some(crate::sanitize_backend_url(&v))
+        } else {
+            None
+        }
+    })
+}
+
+pub fn parse_backend_ca_file_cli_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_nonempty_cli_flag(args, "--backend-ca-file=")
+}
+
+fn parse_nonempty_cli_flag<I, S>(args: I, prefix: &str) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut found = None;
     for raw in args {
-        if let Some(val) = raw.as_ref().strip_prefix("--settings-path=") {
+        if let Some(val) = raw.as_ref().strip_prefix(prefix) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 found = Some(trimmed.to_string());

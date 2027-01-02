@@ -11,3 +11,5 @@ crate-type = ["cdylib"]
 trigger_core = { path = "../trigger_core" }
 trigger_content = { path = "../trigger_content" }
 godot = { version = "0.5.6", features = ["api-4-4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

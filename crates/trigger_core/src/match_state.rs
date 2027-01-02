@@ -301,13 +301,45 @@ pub enum MatchEvent {
     Tick,
 }
 
+/// Explicit cause for a match entering `PostMatch`, allowing matchmade servers to distinguish
+/// legitimate score/time finishes from low-population forfeits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchEndReason {
+    #[default]
+    ScoreLimit,
+    TimeLimit,
+    Forfeit,
+}
+
+impl MatchEndReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ScoreLimit => "score_limit",
+            Self::TimeLimit => "time_limit",
+            Self::Forfeit => "forfeit",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "score_limit" | "scorelimit" => Some(Self::ScoreLimit),
+            "time_limit" | "timelimit" => Some(Self::TimeLimit),
+            "forfeit" => Some(Self::Forfeit),
+            _ => None,
+        }
+    }
+}
+
 /// Lifecycle transitions emitted by `MatchController` so the world layer can respawn/reset cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchTransition {
     None,
     EnteredCountdown,
     EnteredLive,
-    EnteredPostMatch { outcome: MatchOutcome },
+    EnteredPostMatch {
+        outcome: MatchOutcome,
+        reason: MatchEndReason,
+    },
     ReturnedToWarmup,
 }
 
@@ -740,6 +772,7 @@ pub struct MatchController<R: GameModeRules = BuiltinRules> {
     control_point: ControlPointState,
     round_number: u16,
     forced_min_players: bool,
+    pending_reconnect_slots: usize,
     peers: BTreeMap<i64, ScoreboardEntry>,
 }
 
@@ -793,6 +826,7 @@ impl<R: GameModeRules> MatchController<R> {
             control_point: ControlPointState::default(),
             round_number: 0,
             forced_min_players: false,
+            pending_reconnect_slots: 0,
             peers: BTreeMap::new(),
         }
     }
@@ -915,6 +949,35 @@ impl<R: GameModeRules> MatchController<R> {
         );
     }
 
+    /// Restores a rejoining peer's kills, deaths, and score from the matchmade per-account ledger
+    /// so the replicated scoreboard and `score_limit` checks reflect their prior progress.
+    pub fn restore_peer_stats(
+        &mut self,
+        peer_id: i64,
+        kills: u16,
+        deaths: u16,
+        score: i32,
+    ) -> bool {
+        let Some(entry) = self.peers.get_mut(&peer_id) else {
+            return false;
+        };
+        entry.kills = kills;
+        entry.deaths = deaths;
+        entry.score = score;
+        true
+    }
+
+    pub fn pending_reconnect_slots(&self) -> usize {
+        self.pending_reconnect_slots
+    }
+
+    /// Updates how many disconnected accounts are currently held inside a reconnect grace window.
+    /// Immediately re-evaluates population transitions so expiring a grace slot can end a forfeit.
+    pub fn set_pending_reconnect_slots(&mut self, count: usize) -> MatchTransition {
+        self.pending_reconnect_slots = count;
+        self.check_population_transition()
+    }
+
     pub fn remove_peer(&mut self, peer_id: i64) -> MatchTransition {
         self.peers.remove(&peer_id);
         self.check_population_transition()
@@ -1002,7 +1065,7 @@ impl<R: GameModeRules> MatchController<R> {
             self.rules
                 .evaluate_winner(&self.peers, &self.team_scores, &self.config, false);
         if outcome != MatchOutcome::None {
-            return self.enter_post_match(outcome);
+            return self.enter_post_match(outcome, MatchEndReason::ScoreLimit);
         }
         MatchTransition::None
     }
@@ -1053,7 +1116,7 @@ impl<R: GameModeRules> MatchController<R> {
                         &self.config,
                         true,
                     );
-                    return self.enter_post_match(outcome);
+                    return self.enter_post_match(outcome, MatchEndReason::TimeLimit);
                 }
                 self.phase_ticks_remaining -= 1;
                 MatchTransition::None
@@ -1100,6 +1163,7 @@ impl<R: GameModeRules> MatchController<R> {
         self.control_point.reset();
         self.round_number = 0;
         self.forced_min_players = false;
+        self.pending_reconnect_slots = 0;
     }
 
     fn effective_min_players(&self) -> usize {
@@ -1113,15 +1177,19 @@ impl<R: GameModeRules> MatchController<R> {
     fn check_population_transition(&mut self) -> MatchTransition {
         let min_players = self.effective_min_players();
         let active = self.active_peer_count();
+        let effective_live = active.saturating_add(self.pending_reconnect_slots);
         match self.phase {
             MatchPhase::Countdown if active < min_players => self.enter_warmup(),
-            MatchPhase::Live if active == 0 => self.enter_warmup(),
-            MatchPhase::Live if active < min_players && min_players >= 2 => {
-                let outcome =
+            MatchPhase::Live if min_players >= 2 && effective_live < min_players => {
+                let outcome = if active == 0 {
+                    MatchOutcome::Draw
+                } else {
                     self.rules
-                        .evaluate_winner(&self.peers, &self.team_scores, &self.config, true);
-                self.enter_post_match(outcome)
+                        .evaluate_winner(&self.peers, &self.team_scores, &self.config, true)
+                };
+                self.enter_post_match(outcome, MatchEndReason::Forfeit)
             }
+            MatchPhase::Live if effective_live == 0 => self.enter_warmup(),
             _ => MatchTransition::None,
         }
     }
@@ -1131,17 +1199,23 @@ impl<R: GameModeRules> MatchController<R> {
         self.team_scores = [0; MAX_TEAMS];
         self.control_point.reset();
         self.outcome = MatchOutcome::None;
+        self.pending_reconnect_slots = 0;
         self.round_number = self.round_number.wrapping_add(1).max(1);
         self.phase = MatchPhase::Countdown;
         self.phase_ticks_remaining = self.phase_ticks(self.config.countdown_duration_sec);
         MatchTransition::EnteredCountdown
     }
 
-    fn enter_post_match(&mut self, outcome: MatchOutcome) -> MatchTransition {
+    fn enter_post_match(
+        &mut self,
+        outcome: MatchOutcome,
+        reason: MatchEndReason,
+    ) -> MatchTransition {
         self.phase = MatchPhase::PostMatch;
         self.phase_ticks_remaining = self.phase_ticks(self.config.post_match_duration_sec);
         self.outcome = outcome;
-        MatchTransition::EnteredPostMatch { outcome }
+        self.pending_reconnect_slots = 0;
+        MatchTransition::EnteredPostMatch { outcome, reason }
     }
 
     fn enter_warmup(&mut self) -> MatchTransition {
@@ -1150,6 +1224,7 @@ impl<R: GameModeRules> MatchController<R> {
         self.control_point.reset();
         self.outcome = MatchOutcome::None;
         self.forced_min_players = false;
+        self.pending_reconnect_slots = 0;
         self.phase = MatchPhase::Warmup;
         self.phase_ticks_remaining = self.phase_ticks(self.config.warmup_duration_sec);
         MatchTransition::ReturnedToWarmup

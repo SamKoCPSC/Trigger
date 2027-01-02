@@ -1,5 +1,6 @@
 mod ability;
 mod config;
+mod control_plane;
 mod delta_snapshot;
 mod demo;
 mod input_buffer;
@@ -19,6 +20,7 @@ mod server_ops;
 mod settings;
 mod stance;
 mod telemetry;
+mod ticket_crypto;
 mod transport;
 mod ui_state;
 mod vec3;
@@ -30,6 +32,12 @@ pub use ability::{
     AbilityStepOutcome,
 };
 pub use config::SimConfig;
+pub use control_plane::{
+    DEFAULT_LOCAL_BACKEND_URL, MAX_BACKEND_URL_CHARS, MatchAssignment, MatchParticipantResult,
+    MatchResultReport, PlayerProfileStats, PublicServerInfo, QueueState, RecentMatchSummary,
+    ServerPoolStatus, default_backend_url, format_content_hash_hex,
+    is_insecure_non_loopback_http, parse_content_hash_hex, sanitize_backend_url,
+};
 pub use delta_snapshot::SnapshotHistory;
 pub use demo::{
     DEMO_FORMAT_VERSION, DEMO_MAGIC, DEMO_PLAYBACK_SPEEDS, DemoEncoder, DemoError, DemoEvent,
@@ -48,11 +56,11 @@ pub use map::{
 };
 pub use match_state::{
     BuiltinRules, FfaDeathmatchRules, GameModeRules, MAX_TEAMS, MODE_FFA_DEATHMATCH,
-    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEvent,
-    MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole, ScoreboardEntry,
-    ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules, TeamDeathmatchRules,
-    TeamId, is_team_mode_id, mode_slug, parse_mode_id, sort_scoreboard_entries, team_name,
-    team_score_index,
+    MODE_TEAM_CONTROL_POINT, MODE_TEAM_DEATHMATCH, MatchConfig, MatchController, MatchEndReason,
+    MatchEvent, MatchOutcome, MatchPhase, MatchStateSnapshot, MatchTransition, PeerRole,
+    ScoreboardEntry, ServerRttTracker, TEAM_ALPHA, TEAM_BRAVO, TEAM_FFA, TeamControlPointRules,
+    TeamDeathmatchRules, TeamId, is_team_mode_id, mode_slug, parse_mode_id,
+    sort_scoreboard_entries, team_name, team_score_index,
 };
 pub use movement_config::{
     MAX_AIR_JUMPS_CAP, MAX_WALL_JUMPS_CAP, MovementCliOverrides, MovementConfig, MovementFeatures,
@@ -64,7 +72,9 @@ pub use net_types::{
     DecodeError, InputButtons, PlayerInputCmd, PlayerSnapshot, SubTickShot, WorldSnapshot,
     wrap_angle,
 };
-pub use peer_guard::{GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig};
+pub use peer_guard::{
+    GuardVerdict, HandshakeResult, PeerGuard, PeerGuardConfig, TicketValidationContext,
+};
 pub use pmove::PMove;
 pub use prediction::{ClientPredictionBuffer, PredictedFrame, ReconcileOutcome};
 pub use protocol::{
@@ -73,8 +83,9 @@ pub use protocol::{
     sanitize_player_name,
 };
 pub use server_ops::{
-    AdminCommand, DEFAULT_SERVER_MAX_PLAYERS, DEFAULT_SERVER_PORT, MAX_SERVER_PLAYERS,
-    MIN_SERVER_PLAYERS, MatchRulePatch, OpsLogEvent, SERVER_CONFIG_VERSION, ServerConfig,
+    AdminCommand, DEFAULT_MATCH_START_DEADLINE_SEC, DEFAULT_RECONNECT_GRACE_SEC,
+    DEFAULT_SERVER_MAX_PLAYERS, DEFAULT_SERVER_PORT, MAX_SERVER_PLAYERS, MIN_SERVER_PLAYERS,
+    MatchRulePatch, OpsLogEvent, SERVER_CONFIG_VERSION, ServerConfig, load_secret_env_or_file,
     parse_play_demo_cli_arg, parse_record_demo_cli_arg, parse_server_config_path_cli_arg,
 };
 pub use settings::{
@@ -83,7 +94,8 @@ pub use settings::{
     KEY_CTRL, KEY_ESCAPE, KEY_SHIFT, KeybindAction, KeybindMap, LeanMode, MAX_ADS_SENS_SCALE,
     MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS,
     MIN_FOV_DEG, MIN_MOUSE_SENS, MIN_RENDER_SCALE, MsaaQuality, RebindOutcome, SETTINGS_VERSION,
-    UserSettings, WindowModePref, parse_settings_path_cli_arg, sanitize_server_ip,
+    UserSettings, WindowModePref, parse_backend_ca_file_cli_arg, parse_backend_url_cli_arg,
+    parse_settings_path_cli_arg, sanitize_server_ip,
 };
 pub use stance::{
     LedgeProbe, STANCE_CROUCHING, STANCE_DIVING, STANCE_MANTLING, STANCE_PRONE, STANCE_SLIDING,
@@ -91,6 +103,11 @@ pub use stance::{
     StanceSnapshotState, StanceState, StanceStepOutcome, WallContact,
 };
 pub use telemetry::{NetStats, NetTelemetry};
+pub use ticket_crypto::{
+    JoinTicketClaims, MAX_JOIN_TICKET_BYTES, TICKET_CLOCK_SKEW_LEEWAY_SEC, TicketError, TicketKind,
+    base64url_decode, base64url_encode, constant_time_eq, hmac_sha256, sha256, sha256_hex,
+    sign_join_ticket, verify_join_ticket,
+};
 pub use transport::{DeliveryChannel, NetTransport};
 pub use ui_state::{ModeDescriptor, REGISTERED_MODES, SettingsReturn, UiRouter, UiScreen};
 pub use vec3::Vec3;
@@ -898,6 +915,7 @@ mod tests {
             sim_tick_rate: 64,
             weapon_content_hash: WeaponRegistry::builtin_default().content_hash(),
             player_name: "Alice".to_string(),
+            join_ticket: String::new(),
         };
         let hello_bytes = ProtocolCodec::encode_client(&hello);
         assert_eq!(
@@ -1214,37 +1232,40 @@ mod tests {
         let h = WeaponRegistry::builtin_default().content_hash();
         let mut g = PeerGuard::new(1000, cfg);
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, h, "Alice", 0, 16, 64, h),
+            g.handle_hello(2, PROTOCOL_VERSION + 1, 64, h, "Alice", "", 0, 16, 64, h, None),
             HandshakeResult::Rejected { reason } if reason.contains("version")
         ));
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION, 30, h, "Alice", 0, 16, 64, h),
+            g.handle_hello(2, PROTOCOL_VERSION, 30, h, "Alice", "", 0, 16, 64, h, None),
             HandshakeResult::Rejected { reason } if reason.contains("tick rate")
         ));
         assert!(matches!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Alice", 16, 16, 64, h),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Alice", "", 16, 16, 64, h, None),
             HandshakeResult::Rejected { reason } if reason.contains("full")
         ));
 
         // 3. Valid handshake accepts sanitized name and rejects duplicate Hello
         assert_eq!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "  Alice  ", 1, 16, 64, h),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "  Alice  ", "", 1, 16, 64, h, None),
             HandshakeResult::Accepted {
-                display_name: "Alice".to_string()
+                display_name: "Alice".to_string(),
+                account_id: None,
+                team_hint: None,
+                is_guest: false,
             }
         );
         assert!(g.is_authenticated());
         assert_eq!(g.display_name(), Some("Alice"));
         assert!(g.check_handshake_timeout(99_999).is_none());
         assert_eq!(
-            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Evil", 1, 16, 64, h),
+            g.handle_hello(2, PROTOCOL_VERSION, 64, h, "Evil", "", 1, 16, 64, h, None),
             HandshakeResult::ProtocolViolation
         );
 
         // 4. Legitimate 64 Hz + 1.04x clock sync passes both packet rate and speedhack budget
         let mut leg = PeerGuard::new(0, cfg);
         assert!(matches!(
-            leg.handle_hello(3, PROTOCOL_VERSION, 64, h, "Bob", 1, 16, 64, h),
+            leg.handle_hello(3, PROTOCOL_VERSION, 64, h, "Bob", "", 1, 16, 64, h, None),
             HandshakeResult::Accepted { .. }
         ));
         for i in 0..200u64 {
@@ -1357,6 +1378,7 @@ mod tests {
             sim_tick_rate: 64,
             weapon_content_hash: 0,
             player_name: "Alice".to_string(),
+            join_ticket: String::new(),
         });
         hello_with_trailing.push(0x00);
         assert!(matches!(
@@ -1451,7 +1473,7 @@ mod tests {
     #[test]
     fn subtick_shot_wire_encoding_and_validation() {
         let cfg = SimConfig::DEFAULT;
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // Quantization bounds: negative/NaN/Inf -> 0, >= 1.0 -> 255, exact midpoint 0.5 -> 128
         assert_eq!(SubTickShot::quantize_frac(-0.5), 0);
@@ -1750,7 +1772,8 @@ mod tests {
                 is_headshot: false,
             }),
             MatchTransition::EnteredPostMatch {
-                outcome: MatchOutcome::PlayerWin { peer_id: 20 }
+                outcome: MatchOutcome::PlayerWin { peer_id: 20 },
+                reason: MatchEndReason::ScoreLimit,
             }
         );
         assert_eq!(mc.phase(), MatchPhase::PostMatch);
@@ -1852,7 +1875,8 @@ mod tests {
                 points: 3,
             }),
             MatchTransition::EnteredPostMatch {
-                outcome: MatchOutcome::TeamWin { team_id: 1 }
+                outcome: MatchOutcome::TeamWin { team_id: 1 },
+                reason: MatchEndReason::ScoreLimit,
             }
         );
         assert_eq!(ctf.snapshot().team_scores, [3, 0]);
@@ -2276,6 +2300,7 @@ fire = Mouse:99
             ops_log_path: Some("/var/log/arena/ops.jsonl".to_string()),
             auto_record_demos: true,
             demo_dir: "/var/lib/arena/demos".to_string(),
+            ..ServerConfig::default()
         };
 
         let encoded = cfg.to_cfg_string();
@@ -3715,7 +3740,8 @@ msaa_3d = 16x
             MatchTransition::EnteredPostMatch {
                 outcome: MatchOutcome::TeamWin {
                     team_id: TEAM_ALPHA
-                }
+                },
+                reason: MatchEndReason::ScoreLimit,
             }
         );
 
@@ -3767,7 +3793,8 @@ msaa_3d = 16x
             MatchTransition::EnteredPostMatch {
                 outcome: MatchOutcome::TeamWin {
                     team_id: TEAM_ALPHA
-                }
+                },
+                reason: MatchEndReason::ScoreLimit,
             }
         );
         assert_eq!(cp.snapshot().team_scores, [2, 0]);
@@ -3775,7 +3802,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase8_unit2_protocol_v6_demo_server_ops_and_ui_router() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Welcome with map_id + MapChange + MatchState objective fields round-trip
         let welcome = ServerMessage::Welcome {
@@ -4232,7 +4259,7 @@ msaa_3d = 16x
         let cfg = SimConfig::DEFAULT;
 
         // 1. Protocol bumped to v7
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 2. PlayerInputCmd wire encoding: 25 bytes plain, 26 bytes switch-only, 36 bytes fire+switch
         let plain_cmd = PlayerInputCmd {
@@ -5207,7 +5234,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_protocol_v9_hit_confirm_damage_taken_shot_fx_and_audio_settings() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Enriched ShotFx round-trip (arbitrary u8 weapon_id supported for data-driven registries)
         let shot = ServerMessage::ShotFx {
@@ -5367,7 +5394,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase10_5_movement_config_presets_cli_and_protocol_v10_sync() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
 
         // 1. Built-in presets carry expected feature sets
         let sandbox = MovementConfig::sandbox();
@@ -6293,7 +6320,7 @@ msaa_3d = 16x
 
     #[test]
     fn phase11_unit2_protocol_v11_demo_v2_weapon_content_hash_sync() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
         assert_eq!(DEMO_FORMAT_VERSION, 2);
 
         let cfg = SimConfig::DEFAULT;
@@ -6307,6 +6334,7 @@ msaa_3d = 16x
             sim_tick_rate: 64,
             weapon_content_hash: expected_hash,
             player_name: "Tester".to_string(),
+            join_ticket: String::new(),
         };
         let wire = ProtocolCodec::encode_client(&hello);
         assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), hello);
@@ -6319,10 +6347,12 @@ msaa_3d = 16x
             64,
             wrong_hash,
             "Tester",
+            "",
             0,
             16,
             64,
             expected_hash,
+            None,
         ) {
             HandshakeResult::Rejected { reason } => {
                 assert!(
@@ -6344,13 +6374,18 @@ msaa_3d = 16x
                 64,
                 expected_hash,
                 "Tester",
+                "",
                 0,
                 16,
                 64,
                 expected_hash,
+                None,
             ),
             HandshakeResult::Accepted {
-                display_name: "Tester".to_string()
+                display_name: "Tester".to_string(),
+                account_id: None,
+                team_hint: None,
+                is_guest: false,
             }
         );
 
@@ -6381,5 +6416,393 @@ msaa_3d = 16x
                 actual: expected_hash,
             }
         );
+    }
+
+    #[test]
+    fn phase11_unit1_sha256_hmac_rfc_vectors_and_join_tickets() {
+        // FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let mac_hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            mac_hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(constant_time_eq(&mac, &mac));
+        let mut flipped = mac;
+        flipped[31] ^= 0x01;
+        assert!(!constant_time_eq(&mac, &flipped));
+
+        // Base64url round-trip for every remainder length (0, 1, 2)
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"hello-world!"] {
+            let enc = base64url_encode(sample);
+            assert!(!enc.contains('='));
+            assert_eq!(base64url_decode(&enc).as_deref(), Some(sample));
+        }
+
+        // Join ticket signing, ±30s skew leeway, tamper rejection, and lobby vs matchmade shape
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let claims = JoinTicketClaims {
+            ticket_id: "tkt_001".to_string(),
+            kind: TicketKind::Matchmade,
+            account_id: "acc_alice".to_string(),
+            display_name: "Alice".to_string(),
+            server_id: "srv-na-1".to_string(),
+            match_id: "match_42".to_string(),
+            map_id: "arena".to_string(),
+            mode_id: MODE_TEAM_DEATHMATCH,
+            team_hint: TEAM_ALPHA,
+            is_guest: false,
+            iat_unix: 1_000,
+            exp_unix: 1_090,
+        };
+        let token = sign_join_ticket(&claims, secret).expect("valid claims sign cleanly");
+        assert!(token.len() <= MAX_JOIN_TICKET_BYTES);
+        assert_eq!(verify_join_ticket(&token, secret, 1_050).unwrap(), claims);
+        // Within ±30s clock-skew leeway
+        assert_eq!(verify_join_ticket(&token, secret, 970).unwrap(), claims);
+        assert_eq!(verify_join_ticket(&token, secret, 1_120).unwrap(), claims);
+        // Beyond ±30s skew rejected
+        assert_eq!(
+            verify_join_ticket(&token, secret, 969).unwrap_err(),
+            TicketError::NotYetValid
+        );
+        assert_eq!(
+            verify_join_ticket(&token, secret, 1_121).unwrap_err(),
+            TicketError::Expired
+        );
+        // Wrong secret and tampered payload rejected
+        assert_eq!(
+            verify_join_ticket(&token, b"wrong-secret-wrong-secret-wrong!", 1_050).unwrap_err(),
+            TicketError::InvalidSignature
+        );
+        let mut tampered = token.clone().into_bytes();
+        tampered[2] = if tampered[2] == b'A' { b'B' } else { b'A' };
+        assert_eq!(
+            verify_join_ticket(&String::from_utf8(tampered).unwrap(), secret, 1_050).unwrap_err(),
+            TicketError::InvalidSignature
+        );
+
+        // Lobby ticket requires empty match_id; Matchmade ticket requires non-empty match_id
+        let mut bad_lobby = claims.clone();
+        bad_lobby.kind = TicketKind::Lobby;
+        assert!(matches!(
+            sign_join_ticket(&bad_lobby, secret),
+            Err(TicketError::InvalidClaims(_))
+        ));
+        bad_lobby.match_id.clear();
+        let lobby_token = sign_join_ticket(&bad_lobby, secret).unwrap();
+        assert_eq!(
+            verify_join_ticket(&lobby_token, secret, 1_050).unwrap().kind,
+            TicketKind::Lobby
+        );
+    }
+
+    #[test]
+    fn phase11_unit1_protocol_v12_and_peer_guard_ticket_enforcement() {
+        let cfg = SimConfig::DEFAULT;
+        let hash = WeaponRegistry::builtin_default().content_hash();
+        let secret = b"super-secret-ticket-key-32-bytes!";
+
+        let mm_claims = JoinTicketClaims {
+            ticket_id: "tkt_mm".to_string(),
+            kind: TicketKind::Matchmade,
+            account_id: "acc_1".to_string(),
+            display_name: "VerifiedAlice".to_string(),
+            server_id: "srv-1".to_string(),
+            match_id: "m_100".to_string(),
+            map_id: "arena".to_string(),
+            mode_id: MODE_TEAM_DEATHMATCH,
+            team_hint: TEAM_BRAVO,
+            is_guest: false,
+            iat_unix: 2_000,
+            exp_unix: 2_090,
+        };
+        let mm_token = sign_join_ticket(&mm_claims, secret).unwrap();
+
+        // Protocol v12 Hello round-trip preserves weapon_content_hash and join_ticket
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            weapon_content_hash: hash,
+            player_name: "SpoofedName".to_string(),
+            join_ticket: mm_token.clone(),
+        };
+        let wire = ProtocolCodec::encode_client(&hello);
+        assert_eq!(ProtocolCodec::try_decode_client(&wire, &cfg).unwrap(), hello);
+
+        // Non-printable ASCII ticket rejected at codec boundary
+        let bad_hello = ProtocolCodec::encode_client(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            sim_tick_rate: 64,
+            weapon_content_hash: hash,
+            player_name: "Alice".to_string(),
+            join_ticket: "bad ticket\n".to_string(),
+        });
+        assert_eq!(
+            ProtocolCodec::try_decode_client(&bad_hello, &cfg).unwrap_err(),
+            DecodeError::InvalidUtf8
+        );
+
+        // PeerGuard enforces missing ticket, wrong server, wrong account, lobby ticket during match
+        let expected_accounts = vec!["acc_1".to_string(), "acc_2".to_string()];
+        let ctx = TicketValidationContext {
+            ticket_secret: secret,
+            server_id: "srv-1",
+            expected_match_id: Some("m_100"),
+            expected_accounts: Some(&expected_accounts),
+            connected_account_ids: &[],
+            allow_lobby_tickets: true,
+            now_unix: 2_010,
+        };
+
+        let mut g = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, hash, "Spoof", "", 0, 16, 64, hash, Some(&ctx)),
+            HandshakeResult::Rejected { reason } if reason.contains("join ticket")
+        ));
+
+        let lobby_token = sign_join_ticket(
+            &JoinTicketClaims {
+                kind: TicketKind::Lobby,
+                match_id: String::new(),
+                ..mm_claims.clone()
+            },
+            secret,
+        )
+        .unwrap();
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, hash, "Spoof", &lobby_token, 0, 16, 64, hash, Some(&ctx)),
+            HandshakeResult::Rejected { reason } if reason.contains("active match")
+        ));
+
+        let wrong_acc_token = sign_join_ticket(
+            &JoinTicketClaims {
+                account_id: "acc_intruder".to_string(),
+                ..mm_claims.clone()
+            },
+            secret,
+        )
+        .unwrap();
+        assert!(matches!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, hash, "Spoof", &wrong_acc_token, 0, 16, 64, hash, Some(&ctx)),
+            HandshakeResult::Rejected { reason } if reason.contains("not assigned")
+        ));
+
+        // Valid matchmade ticket binds authoritative display_name, account_id, and team_hint
+        assert_eq!(
+            g.handle_hello(2, PROTOCOL_VERSION, 64, hash, "SpoofedName", &mm_token, 0, 16, 64, hash, Some(&ctx)),
+            HandshakeResult::Accepted {
+                display_name: "VerifiedAlice".to_string(),
+                account_id: Some("acc_1".to_string()),
+                team_hint: Some(TEAM_BRAVO),
+                is_guest: false,
+            }
+        );
+
+        // H6: Full server (2/2) still accepts duplicate-account reconnect when account is already connected
+        let connected = vec!["acc_1".to_string(), "acc_2".to_string()];
+        let full_ctx = TicketValidationContext {
+            connected_account_ids: &connected,
+            ..ctx
+        };
+        let mut g_dup = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        assert!(matches!(
+            g_dup.handle_hello(9, PROTOCOL_VERSION, 64, hash, "Alice", &mm_token, 2, 2, 64, hash, Some(&full_ctx)),
+            HandshakeResult::Accepted { account_id: Some(ref id), .. } if id == "acc_1"
+        ));
+        let mut g_full_new = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        let acc3_token = sign_join_ticket(
+            &JoinTicketClaims {
+                account_id: "acc_3".to_string(),
+                ..mm_claims.clone()
+            },
+            secret,
+        )
+        .unwrap();
+        let expected_3 = vec!["acc_1".to_string(), "acc_2".to_string(), "acc_3".to_string()];
+        let full_ctx3 = TicketValidationContext {
+            expected_accounts: Some(&expected_3),
+            connected_account_ids: &connected,
+            ..ctx
+        };
+        assert!(matches!(
+            g_full_new.handle_hello(10, PROTOCOL_VERSION, 64, hash, "C", &acc3_token, 2, 2, 64, hash, Some(&full_ctx3)),
+            HandshakeResult::Rejected { reason } if reason.contains("Server is full")
+        ));
+
+        // Open public lobby server (no active match) accepts Lobby ticket and rejects Matchmade ticket
+        let lobby_ctx = TicketValidationContext {
+            ticket_secret: secret,
+            server_id: "srv-1",
+            expected_match_id: None,
+            expected_accounts: None,
+            connected_account_ids: &[],
+            allow_lobby_tickets: true,
+            now_unix: 2_010,
+        };
+        let mut g2 = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        assert!(matches!(
+            g2.handle_hello(3, PROTOCOL_VERSION, 64, hash, "A", &mm_token, 0, 16, 64, hash, Some(&lobby_ctx)),
+            HandshakeResult::Rejected { .. }
+        ));
+        assert!(matches!(
+            g2.handle_hello(3, PROTOCOL_VERSION, 64, hash, "A", &lobby_token, 0, 16, 64, hash, Some(&lobby_ctx)),
+            HandshakeResult::Accepted { account_id: Some(ref id), .. } if id == "acc_1"
+        ));
+    }
+
+    #[test]
+    fn phase11_unit1_reconnect_grace_1v1_and_restore_peer_stats() {
+        let cfg = MatchConfig {
+            mode_id: MODE_FFA_DEATHMATCH,
+            score_limit: 2,
+            min_players: 2,
+            warmup_duration_sec: 1,
+            countdown_duration_sec: 1,
+            match_duration_sec: 60,
+            post_match_duration_sec: 2,
+        };
+        let mut mc = MatchController::for_mode(cfg, 1);
+        mc.add_peer_with_team(10, PeerRole::Active, TEAM_FFA);
+        mc.add_peer_with_team(20, PeerRole::Active, TEAM_FFA);
+        mc.set_peer_ready(10, true);
+        mc.set_peer_ready(20, true);
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredCountdown);
+        assert_eq!(mc.step_tick(), MatchTransition::EnteredLive);
+
+        // Peer 20 scores 1 kill (score = 1 / 2)
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 20,
+                victim_id: 10,
+                is_headshot: false,
+            }),
+            MatchTransition::None
+        );
+        let saved = *mc.peer(20).unwrap();
+        assert_eq!((saved.kills, saved.deaths, saved.score), (1, 0, 1));
+
+        // Peer 20 disconnects in a 1v1 while reconnect grace window is open -> match stays Live!
+        assert_eq!(mc.set_pending_reconnect_slots(1), MatchTransition::None);
+        assert_eq!(mc.remove_peer(20), MatchTransition::None);
+        assert_eq!(mc.phase(), MatchPhase::Live);
+        assert_eq!(mc.step_tick(), MatchTransition::None);
+
+        // Peer 20 rejoins on a new peer_id (25) within grace -> stats restored, next kill wins!
+        mc.add_peer_with_team(25, PeerRole::Active, TEAM_FFA);
+        assert!(mc.restore_peer_stats(25, saved.kills, saved.deaths, saved.score));
+        assert_eq!(mc.set_pending_reconnect_slots(0), MatchTransition::None);
+        assert_eq!(mc.peer(25).unwrap().score, 1);
+        assert_eq!(
+            mc.record_event(MatchEvent::Elimination {
+                killer_id: 25,
+                victim_id: 10,
+                is_headshot: true,
+            }),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::PlayerWin { peer_id: 25 },
+                reason: MatchEndReason::ScoreLimit,
+            }
+        );
+
+        // Separate 1v1: grace expires without rejoin -> MatchEndReason::Forfeit
+        let mut mc2 = MatchController::for_mode(cfg, 1);
+        mc2.add_peer_with_team(10, PeerRole::Active, TEAM_FFA);
+        mc2.add_peer_with_team(20, PeerRole::Active, TEAM_FFA);
+        mc2.set_peer_ready(10, true);
+        mc2.set_peer_ready(20, true);
+        mc2.step_tick();
+        mc2.step_tick();
+        assert_eq!(mc2.set_pending_reconnect_slots(1), MatchTransition::None);
+        assert_eq!(mc2.remove_peer(20), MatchTransition::None);
+        assert_eq!(
+            mc2.set_pending_reconnect_slots(0),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::PlayerWin { peer_id: 10 },
+                reason: MatchEndReason::Forfeit,
+            }
+        );
+
+        // H3: Both players disconnect and their graces expire simultaneously -> EnteredPostMatch(Draw, Forfeit)
+        let mut mc3 = MatchController::for_mode(cfg, 1);
+        mc3.add_peer_with_team(10, PeerRole::Active, TEAM_FFA);
+        mc3.add_peer_with_team(20, PeerRole::Active, TEAM_FFA);
+        mc3.set_peer_ready(10, true);
+        mc3.set_peer_ready(20, true);
+        mc3.step_tick();
+        mc3.step_tick();
+        assert_eq!(mc3.set_pending_reconnect_slots(2), MatchTransition::None);
+        assert_eq!(mc3.remove_peer(10), MatchTransition::None);
+        assert_eq!(mc3.remove_peer(20), MatchTransition::None);
+        assert_eq!(
+            mc3.set_pending_reconnect_slots(0),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::Draw,
+                reason: MatchEndReason::Forfeit,
+            }
+        );
+    }
+
+    #[test]
+    fn phase11_unit1_control_plane_server_and_user_config() {
+        let mut sc = ServerConfig::default();
+        let warns = sc.apply_cli_args([
+            "--backend-url=https://api.example.com/",
+            "--backend-ca-file=/etc/trigger/ca.pem",
+            "--public-host=203.0.113.10",
+            "--public-port=27777",
+            "--region=US-East",
+            "--server-id=srv-edge-1",
+            "--require-ticket",
+            "--public-lobby",
+            "--reconnect-grace-sec=45",
+            "--match-start-deadline-sec=75",
+        ]);
+        assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+        assert_eq!(sc.backend_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(sc.backend_ca_file.as_deref(), Some("/etc/trigger/ca.pem"));
+        assert_eq!(sc.public_host.as_deref(), Some("203.0.113.10"));
+        assert_eq!(sc.effective_public_port(), 27777);
+        assert_eq!(sc.region, "us-east");
+        assert_eq!(sc.server_id.as_deref(), Some("srv-edge-1"));
+        assert!(sc.require_ticket);
+        assert!(sc.public_lobby);
+        assert_eq!(sc.reconnect_grace_sec, 45);
+        assert_eq!(sc.match_start_deadline_sec, 75);
+
+        let serialized = sc.to_cfg_string();
+        let (parsed, p_warns) = ServerConfig::from_cfg_str(&serialized);
+        assert!(p_warns.is_empty(), "unexpected cfg warnings: {p_warns:?}");
+        assert_eq!(parsed, sc);
+        assert_eq!(AdminCommand::parse("drain").unwrap(), AdminCommand::Drain);
+
+        // UserSettings backend_url round-trip and plaintext non-loopback HTTP detector (including M2 edge cases)
+        let us = UserSettings {
+            backend_url: "https://play.triggerfps.net/".to_string(),
+            ..UserSettings::default()
+        };
+        let (us_rt, us_warns) = UserSettings::from_cfg_str(&us.to_cfg_string());
+        assert!(us_warns.is_empty(), "unexpected settings warnings: {us_warns:?}");
+        assert_eq!(us_rt.backend_url, "https://play.triggerfps.net");
+        assert!(!is_insecure_non_loopback_http("https://play.triggerfps.net"));
+        assert!(!is_insecure_non_loopback_http("http://127.0.0.1:8080"));
+        assert!(!is_insecure_non_loopback_http("http://127.0.0.2:8080"));
+        assert!(!is_insecure_non_loopback_http("http://localhost:8080"));
+        assert!(!is_insecure_non_loopback_http("http://[::1]:8080"));
+        assert!(is_insecure_non_loopback_http("http://203.0.113.5:8080"));
+        assert!(is_insecure_non_loopback_http("http://play.triggerfps.net"));
+        assert!(is_insecure_non_loopback_http("http://127.evil.com:8080"));
+        assert!(is_insecure_non_loopback_http("HTTP://play.triggerfps.net"));
+        assert!(!is_insecure_non_loopback_http("éééé"));
     }
 }

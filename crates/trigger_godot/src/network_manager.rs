@@ -26,6 +26,7 @@ pub struct NetworkManager {
     play_demo_cli_path: Option<String>,
     local_player_name: String,
     last_synced_settings_name: String,
+    pending_join_ticket: String,
     base: Base<Node>,
 }
 
@@ -58,6 +59,10 @@ impl NetworkManager {
 
     pub fn local_player_name(&self) -> &str {
         &self.local_player_name
+    }
+
+    pub fn take_pending_join_ticket(&mut self) -> String {
+        std::mem::take(&mut self.pending_join_ticket)
     }
 
     fn scene_multiplayer(&self) -> Option<Gd<SceneMultiplayer>> {
@@ -108,6 +113,7 @@ impl INode for NetworkManager {
             play_demo_cli_path: None,
             local_player_name: "Player".to_string(),
             last_synced_settings_name: "Player".to_string(),
+            pending_join_ticket: String::new(),
             base,
         }
     }
@@ -178,7 +184,23 @@ impl INode for NetworkManager {
         for warning in cli_warnings {
             godot_warn!("{warning}");
         }
-        self.server_config = srv_cfg;
+        if srv_cfg.backend_url.is_none()
+            && let Ok(env_url) = std::env::var("TRIGGER_BACKEND_URL")
+        {
+            let trimmed = env_url.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                srv_cfg.backend_url = Some(trigger_core::sanitize_backend_url(trimmed));
+            }
+        }
+        if srv_cfg.backend_ca_file.is_none()
+            && let Ok(env_ca) = std::env::var("TRIGGER_BACKEND_CA_FILE")
+        {
+            let trimmed = env_ca.trim();
+            if !trimmed.is_empty() {
+                srv_cfg.backend_ca_file = Some(trimmed.to_string());
+            }
+        }
+        self.server_config = srv_cfg.sanitized();
         self.record_demo_cli_path = parse_record_demo_cli_arg(&all_args);
         self.play_demo_cli_path = parse_play_demo_cli_arg(&all_args);
 
@@ -312,7 +334,16 @@ impl NetworkManager {
             return Error::ERR_UNCONFIGURED;
         };
 
-        let max_clients = i32::from(self.server_config.max_players.max(1));
+        // Keep transport headroom above logical `max_players` so `PeerGuard::handle_hello` remains
+        // the authoritative capacity gate — allowing full servers to reject overflow with a clean
+        // `Welcome(accepted=false)` and admit duplicate-account ticket reconnects to kick stale peers.
+        let max_clients = i32::from(
+            self.server_config
+                .max_players
+                .max(1)
+                .saturating_add(4)
+                .min(64),
+        );
         let mut peer = ENetMultiplayerPeer::new_gd();
         let err = peer
             .create_server_ex(port)
@@ -340,6 +371,16 @@ impl NetworkManager {
 
     #[func]
     pub fn join_server(&mut self, address: GString, port: i32) -> Error {
+        self.join_server_with_ticket(address, port, GString::new())
+    }
+
+    #[func]
+    pub fn join_server_with_ticket(
+        &mut self,
+        address: GString,
+        port: i32,
+        join_ticket: GString,
+    ) -> Error {
         self.close_session();
         let Some(mut mp) = self.base().get_multiplayer() else {
             godot_error!("[Net] Cannot join server: MultiplayerAPI is unavailable.");
@@ -353,6 +394,7 @@ impl NetworkManager {
             return err;
         }
 
+        self.pending_join_ticket = join_ticket.to_string();
         mp.set_multiplayer_peer(&peer.upcast::<MultiplayerPeer>());
         godot_print!("[Net] Connecting to {address}:{port}...");
         Error::OK
@@ -370,6 +412,7 @@ impl NetworkManager {
             mp.set_multiplayer_peer(Gd::null_arg());
         }
         self.is_dedicated_server = false;
+        self.pending_join_ticket.clear();
         had_enet
     }
 

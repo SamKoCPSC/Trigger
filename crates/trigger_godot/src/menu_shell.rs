@@ -2,8 +2,9 @@ use trigger_core::{
     AdsMode, CrosshairColor, CrosshairConfig, CrouchMode, DEMO_PLAYBACK_SPEEDS, DisplayResolution,
     KeybindAction, LeanMode, MAX_ADS_SENS_SCALE, MAX_CAP_FPS, MAX_FOV_DEG, MAX_MOUSE_SENS,
     MAX_PLAYER_NAME_CHARS, MAX_RENDER_SCALE, MIN_ADS_SENS_SCALE, MIN_CAP_FPS, MIN_FOV_DEG,
-    MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, REGISTERED_MAPS, REGISTERED_MODES,
-    UiRouter, UiScreen, UserSettings, WindowModePref, find_map,
+    MIN_MOUSE_SENS, MIN_RENDER_SCALE, MatchConfig, MsaaQuality, PROTOCOL_VERSION, REGISTERED_MAPS,
+    REGISTERED_MODES, UiRouter, UiScreen, UserSettings, WindowModePref, find_map,
+    is_insecure_non_loopback_http, mode_slug,
 };
 use godot::builtin::Side;
 use godot::classes::control::{LayoutPreset, MouseFilter, SizeFlags};
@@ -16,6 +17,7 @@ use godot::classes::{
 use godot::global::{Error, HorizontalAlignment};
 use godot::prelude::*;
 
+use crate::client_control_plane::ClientControlPlane;
 use crate::game_world::GameWorld;
 use crate::hud_controller::{DemoTransportSnapshot, HudController};
 use crate::network_manager::NetworkManager;
@@ -134,11 +136,41 @@ pub fn make_panel_style(border_color: Color) -> Gd<StyleBoxFlat> {
     style
 }
 
+struct HomeAccountBar {
+    summary_label: Gd<Label>,
+    signed_out_row: Gd<HBoxContainer>,
+    signed_in_row: Gd<HBoxContainer>,
+    rejoin_panel: Gd<PanelContainer>,
+    rejoin_label: Gd<Label>,
+}
+
+struct AuthModal {
+    root: Gd<Control>,
+    sign_in_tab: Gd<Button>,
+    register_tab: Gd<Button>,
+    username_input: Gd<LineEdit>,
+    password_input: Gd<LineEdit>,
+    display_name_row: Gd<HBoxContainer>,
+    display_name_input: Gd<LineEdit>,
+    insecure_http_warn: Gd<Label>,
+    allow_insecure_http: Gd<CheckButton>,
+    feedback_label: Gd<Label>,
+    submit_btn: Gd<Button>,
+    is_register_mode: bool,
+}
+
 struct PlayScreen {
     root: Gd<Control>,
+    rejoin_panel: Gd<PanelContainer>,
+    rejoin_label: Gd<Label>,
     mode_buttons: Vec<(u8, Gd<Button>)>,
     map_buttons: Vec<(&'static str, Gd<Button>)>,
     name_input: Gd<LineEdit>,
+    mm_region_input: Gd<LineEdit>,
+    mm_status_label: Gd<Label>,
+    mm_find_btn: Gd<Button>,
+    server_browser_status: Gd<Label>,
+    server_list_vbox: Gd<VBoxContainer>,
     host_port_input: Gd<LineEdit>,
     score_limit_spin: Gd<SpinBox>,
     match_sec_spin: Gd<SpinBox>,
@@ -156,6 +188,7 @@ struct SettingsScreen {
     feedback_label: Gd<Label>,
 
     name_input: Gd<LineEdit>,
+    backend_url_input: Gd<LineEdit>,
     sens_slider: Gd<HSlider>,
     sens_value: Gd<Label>,
     ads_mode_buttons: Vec<(AdsMode, Gd<Button>)>,
@@ -224,7 +257,9 @@ pub struct MenuShell {
     menu_backdrop_root: Gd<Control>,
     home_root: Gd<Control>,
     home_profile_label: Gd<Label>,
+    home_account: HomeAccountBar,
     home_status_label: Gd<Label>,
+    auth_modal: AuthModal,
 
     play: PlayScreen,
     replays: ReplaysScreen,
@@ -261,7 +296,7 @@ impl MenuShell {
         // `menu_backdrop_scene` is configured on GameWorld (keeps startup map-free and crisp).
         let menu_backdrop_root = build_menu_2d_backdrop(parent);
 
-        let (home_root, home_profile_label, home_status_label) =
+        let (home_root, home_profile_label, home_account, home_status_label) =
             build_home_screen(parent, hud.clone());
 
         let play = build_play_screen(
@@ -283,13 +318,16 @@ impl MenuShell {
         let (pause_root, pause_ready_btn, pause_role_btn, pause_record_btn) =
             build_pause_screen(parent, hud.clone(), net, world);
 
-        let settings = build_settings_screen(parent, hud, settings_store, &initial_settings);
+        let settings = build_settings_screen(parent, hud.clone(), settings_store, &initial_settings);
+        let auth_modal = build_auth_modal(parent, hud);
 
         let mut shell = Self {
             menu_backdrop_root,
             home_root,
             home_profile_label,
+            home_account,
             home_status_label,
+            auth_modal,
             play,
             replays,
             demo_bar,
@@ -307,6 +345,179 @@ impl MenuShell {
         shell.select_settings_tab(0);
         shell.sync_from_saved_settings(&initial_settings, &initial_net_name);
         shell
+    }
+
+    pub fn open_auth_modal(&mut self, register_mode: bool, backend_url: &str) {
+        self.set_auth_modal_mode(register_mode);
+        let insecure = is_insecure_non_loopback_http(backend_url);
+        self.auth_modal.insecure_http_warn.set_visible(insecure);
+        self.auth_modal.allow_insecure_http.set_visible(insecure);
+        self.auth_modal
+            .allow_insecure_http
+            .set_pressed_no_signal(false);
+        self.auth_modal.feedback_label.set_text("");
+        self.auth_modal.root.set_visible(true);
+    }
+
+    pub fn close_auth_modal(&mut self) {
+        self.auth_modal.root.set_visible(false);
+        self.auth_modal.password_input.set_text("");
+    }
+
+    pub fn set_auth_modal_mode(&mut self, register_mode: bool) {
+        self.auth_modal.is_register_mode = register_mode;
+        set_button_selected(&mut self.auth_modal.sign_in_tab, !register_mode);
+        set_button_selected(&mut self.auth_modal.register_tab, register_mode);
+        self.auth_modal
+            .display_name_row
+            .set_visible(register_mode);
+        self.auth_modal.submit_btn.set_text(if register_mode {
+            "CREATE ACCOUNT"
+        } else {
+            "SIGN IN"
+        });
+    }
+
+    pub fn auth_modal_inputs(&self) -> (bool, String, String, String, bool) {
+        (
+            self.auth_modal.is_register_mode,
+            self.auth_modal.username_input.get_text().to_string(),
+            self.auth_modal.password_input.get_text().to_string(),
+            self.auth_modal.display_name_input.get_text().to_string(),
+            self.auth_modal.allow_insecure_http.is_pressed(),
+        )
+    }
+
+    pub fn mm_region_text(&self) -> String {
+        let raw = self.play.mm_region_input.get_text().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "local".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
+    pub fn sync_control_plane(
+        &mut self,
+        cp: &ClientControlPlane,
+        local_weapon_hash_hex: &str,
+        hud: Gd<HudController>,
+    ) {
+        // 1. Home Account / Profile Bar
+        if let Some(sess) = cp.session() {
+            self.home_account.signed_out_row.set_visible(false);
+            self.home_account.signed_in_row.set_visible(true);
+            let summary = if sess.is_guest {
+                format!("ACCOUNT: {}  [GUEST]   •   Stats not saved", sess.display_name)
+            } else if let Some(prof) = cp.profile() {
+                format!(
+                    "ACCOUNT: {}   •   W/L {}-{}   •   K/D {}-{}   •   {} Matches",
+                    prof.display_name,
+                    prof.wins,
+                    prof.losses,
+                    prof.kills,
+                    prof.deaths,
+                    prof.matches_played
+                )
+            } else {
+                format!("ACCOUNT: {}   •   Loading stats...", sess.display_name)
+            };
+            self.home_account.summary_label.set_text(&summary);
+            if self.auth_modal.root.is_visible() {
+                self.close_auth_modal();
+            }
+        } else {
+            self.home_account.signed_out_row.set_visible(true);
+            self.home_account.signed_in_row.set_visible(false);
+            self.home_account
+                .summary_label
+                .set_text("NOT SIGNED IN   •   Play offline/LAN or sign in for Matchmaking & Stats");
+        }
+
+        self.auth_modal
+            .feedback_label
+            .set_text(cp.auth_feedback());
+
+        // 2. Rejoin Match banner on both Home and Play screens
+        if let Some(offer) = cp.rejoin_offer() {
+            let text = format!(
+                "ACTIVE MATCH IN PROGRESS  •  {} ({}:{})",
+                offer.map_id, offer.public_host, offer.public_port
+            );
+            self.home_account.rejoin_label.set_text(&text);
+            self.home_account.rejoin_panel.set_visible(true);
+            self.play.rejoin_label.set_text(&text);
+            self.play.rejoin_panel.set_visible(true);
+        } else {
+            self.home_account.rejoin_panel.set_visible(false);
+            self.play.rejoin_panel.set_visible(false);
+        }
+
+        // 3. Play Matchmaking Queue widget
+        if cp.is_searching() {
+            self.play.mm_find_btn.set_text("CANCEL SEARCH");
+        } else {
+            self.play.mm_find_btn.set_text("FIND MATCH");
+        }
+        let mm_text = if cp.queue_status_text().is_empty() {
+            format!("Backend: {}   •   Ready to queue", cp.backend_url())
+        } else {
+            cp.queue_status_text().to_string()
+        };
+        self.play.mm_status_label.set_text(&mm_text);
+
+        // 4. Play Server Browser list (with compatibility gating!)
+        self.play
+            .server_browser_status
+            .set_text(cp.server_browser_status());
+        for mut child in self.play.server_list_vbox.get_children().iter_shared() {
+            self.play.server_list_vbox.remove_child(&child);
+            child.queue_free();
+        }
+        let local_hash_lower = local_weapon_hash_hex.to_ascii_lowercase();
+        for srv in cp.servers() {
+            let compatible = srv.protocol_version == PROTOCOL_VERSION
+                && srv.weapon_content_hash_hex.eq_ignore_ascii_case(&local_hash_lower);
+            let mut row = HBoxContainer::new_alloc();
+            row.add_theme_constant_override("separation", 8);
+            let compat_tag = if compatible { "OK" } else { "INCOMPAT" };
+            let lock_tag = if srv.requires_ticket { " [TKT]" } else { "" };
+            let mut info = make_label(
+                &format!(
+                    "{} [{}]  •  {}/{}  •  {}/{}  •  {}  [{}]{}",
+                    srv.server_name,
+                    srv.region,
+                    srv.map_id,
+                    mode_slug(srv.mode_id),
+                    srv.player_count,
+                    srv.max_players,
+                    srv.status.to_ascii_uppercase(),
+                    compat_tag,
+                    lock_tag
+                ),
+                11,
+                if compatible {
+                    Color::from_rgb(0.86, 0.94, 0.98)
+                } else {
+                    Color::from_rgb(0.55, 0.58, 0.64)
+                },
+                HorizontalAlignment::LEFT,
+            );
+            info.set_h_size_flags(SizeFlags::EXPAND_FILL);
+            row.add_child(&info);
+
+            let mut join_btn = make_button(if compatible { "JOIN" } else { "MISMATCH" }, 24.0);
+            join_btn.set_custom_minimum_size(Vector2::new(72.0, 24.0));
+            join_btn.set_disabled(!compatible || srv.status != "idle");
+            let mut h = hud.clone();
+            let sid = srv.server_id.clone();
+            join_btn.signals().pressed().connect(move || {
+                h.bind_mut().servers_join(GString::from(sid.as_str()));
+            });
+            row.add_child(&join_btn);
+            self.play.server_list_vbox.add_child(&row);
+        }
     }
 
     pub fn sync_screen(&mut self, router: &UiRouter, has_3d_backdrop: bool) {
@@ -629,6 +840,7 @@ impl MenuShell {
     pub fn read_draft_from_controls(&mut self) -> UserSettings {
         let s = &self.settings;
         self.settings_draft.player_name = s.name_input.get_text().to_string();
+        self.settings_draft.backend_url = s.backend_url_input.get_text().to_string();
         self.settings_draft.mouse_sensitivity = s.sens_slider.get_value() as f32;
         self.settings_draft.ads_sens_scale = s.ads_sens_slider.get_value() as f32;
         self.settings_draft.invert_y = s.invert_y.is_pressed();
@@ -763,6 +975,7 @@ impl MenuShell {
         let cfg = self.settings_draft.clone();
         let ui = &mut self.settings;
         ui.name_input.set_text(&cfg.player_name);
+        ui.backend_url_input.set_text(&cfg.backend_url);
         ui.sens_slider
             .set_value_no_signal(f64::from(cfg.mouse_sensitivity));
         for (mode, btn) in &mut ui.ads_mode_buttons {
@@ -950,16 +1163,47 @@ fn make_button(text: &str, min_height: f32) -> Gd<Button> {
     btn
 }
 
+fn build_rejoin_banner(
+    hud: Gd<HudController>,
+    padding: i32,
+    btn_height: f32,
+) -> (Gd<PanelContainer>, Gd<Label>) {
+    let (mut panel, mut margin) =
+        make_padded_panel(Color::from_rgba(1.0, 0.78, 0.24, 0.85), padding);
+    panel.set_visible(false);
+    let mut row = HBoxContainer::new_alloc();
+    row.add_theme_constant_override("separation", 10);
+    let mut label = make_label(
+        "ACTIVE MATCH IN PROGRESS",
+        12,
+        Color::from_rgb(1.0, 0.86, 0.35),
+        HorizontalAlignment::LEFT,
+    );
+    label.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut rejoin_btn = make_button("REJOIN MATCH", btn_height);
+    rejoin_btn.set_custom_minimum_size(Vector2::new(132.0, btn_height));
+    row.add_child(&label);
+    row.add_child(&rejoin_btn);
+    margin.add_child(&row);
+    {
+        let mut h = hud;
+        rejoin_btn.signals().pressed().connect(move || {
+            h.bind_mut().mm_rejoin_match();
+        });
+    }
+    (panel, label)
+}
+
 fn build_home_screen(
     parent: &mut Gd<Control>,
     hud: Gd<HudController>,
-) -> (Gd<Control>, Gd<Label>, Gd<Label>) {
+) -> (Gd<Control>, Gd<Label>, HomeAccountBar, Gd<Label>) {
     let (root, mut center) = build_backdrop_root(parent, 0.42, false);
     let mut vbox = make_card(
         &mut center,
-        460.0,
+        540.0,
         Color::from_rgba(0.25, 0.85, 0.95, 0.65),
-        28,
+        24,
     );
 
     vbox.add_child(&make_label(
@@ -981,6 +1225,54 @@ fn build_home_screen(
         HorizontalAlignment::CENTER,
     ));
 
+    // Account / Profile Bar (Control Plane)
+    let (acct_panel, mut acct_margin) =
+        make_padded_panel(Color::from_rgba(0.28, 0.82, 0.96, 0.45), 10);
+    let mut acct_vbox = VBoxContainer::new_alloc();
+    acct_vbox.add_theme_constant_override("separation", 6);
+    let mut summary_label = make_label(
+        "NOT SIGNED IN   •   Play offline/LAN or sign in for Matchmaking & Stats",
+        12,
+        Color::from_rgb(0.86, 0.95, 1.0),
+        HorizontalAlignment::CENTER,
+    );
+    summary_label.set_autowrap_mode(AutowrapMode::WORD);
+    acct_vbox.add_child(&summary_label);
+
+    let mut signed_out_row = HBoxContainer::new_alloc();
+    signed_out_row.add_theme_constant_override("separation", 8);
+    let mut sign_in_btn = make_button("SIGN IN", 28.0);
+    sign_in_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut register_btn = make_button("REGISTER", 28.0);
+    register_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut guest_btn = make_button("PLAY AS GUEST", 28.0);
+    guest_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    signed_out_row.add_child(&sign_in_btn);
+    signed_out_row.add_child(&register_btn);
+    signed_out_row.add_child(&guest_btn);
+    acct_vbox.add_child(&signed_out_row);
+
+    let mut signed_in_row = HBoxContainer::new_alloc();
+    signed_in_row.add_theme_constant_override("separation", 8);
+    signed_in_row.set_visible(false);
+    let mut refresh_prof_btn = make_button("REFRESH STATS", 26.0);
+    refresh_prof_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut sign_out_btn = make_button("SIGN OUT", 26.0);
+    sign_out_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut sign_out_all_btn = make_button("SIGN OUT ALL", 26.0);
+    sign_out_all_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    signed_in_row.add_child(&refresh_prof_btn);
+    signed_in_row.add_child(&sign_out_btn);
+    signed_in_row.add_child(&sign_out_all_btn);
+    acct_vbox.add_child(&signed_in_row);
+
+    acct_margin.add_child(&acct_vbox);
+    vbox.add_child(&acct_panel);
+
+    // Active-Match Rejoin Banner (hidden unless backend reports an in-progress match)
+    let (rejoin_panel, rejoin_label) = build_rejoin_banner(hud.clone(), 8, 28.0);
+    vbox.add_child(&rejoin_panel);
+
     let profile = make_label(
         "PLAYER: Player   •   FOV 103°   •   SENS 1.00",
         12,
@@ -989,10 +1281,10 @@ fn build_home_screen(
     );
     vbox.add_child(&profile);
 
-    let play_btn = make_button("PLAY  —  HOST OR JOIN MATCH", 42.0);
-    let replays_btn = make_button("REPLAYS  —  WATCH .afps DEMOS", 38.0);
-    let settings_btn = make_button("SETTINGS", 38.0);
-    let quit_btn = make_button("QUIT TO DESKTOP", 34.0);
+    let play_btn = make_button("PLAY  —  MATCHMAKING, BROWSER & LAN", 40.0);
+    let replays_btn = make_button("REPLAYS  —  WATCH .afps DEMOS", 34.0);
+    let settings_btn = make_button("SETTINGS", 34.0);
+    let quit_btn = make_button("QUIT TO DESKTOP", 32.0);
     vbox.add_child(&play_btn);
     vbox.add_child(&replays_btn);
     vbox.add_child(&settings_btn);
@@ -1008,6 +1300,42 @@ fn build_home_screen(
     status.set_visible(false);
     vbox.add_child(&status);
 
+    {
+        let mut h = hud.clone();
+        sign_in_btn.signals().pressed().connect(move || {
+            h.bind_mut().open_auth_modal(false);
+        });
+    }
+    {
+        let mut h = hud.clone();
+        register_btn.signals().pressed().connect(move || {
+            h.bind_mut().open_auth_modal(true);
+        });
+    }
+    {
+        let mut h = hud.clone();
+        guest_btn.signals().pressed().connect(move || {
+            h.bind_mut().auth_play_guest(GString::new());
+        });
+    }
+    {
+        let mut h = hud.clone();
+        refresh_prof_btn.signals().pressed().connect(move || {
+            h.bind_mut().auth_refresh_profile();
+        });
+    }
+    {
+        let mut h = hud.clone();
+        sign_out_btn.signals().pressed().connect(move || {
+            h.bind_mut().auth_sign_out(false);
+        });
+    }
+    {
+        let mut h = hud.clone();
+        sign_out_all_btn.signals().pressed().connect(move || {
+            h.bind_mut().auth_sign_out(true);
+        });
+    }
     {
         let mut h = hud.clone();
         play_btn.signals().pressed().connect(move || {
@@ -1033,7 +1361,148 @@ fn build_home_screen(
         });
     }
 
-    (root, profile, status)
+    let home_account = HomeAccountBar {
+        summary_label,
+        signed_out_row,
+        signed_in_row,
+        rejoin_panel,
+        rejoin_label,
+    };
+
+    (root, profile, home_account, status)
+}
+
+fn build_auth_modal(parent: &mut Gd<Control>, hud: Gd<HudController>) -> AuthModal {
+    let (mut root, mut center) = build_backdrop_root(parent, 0.86, false);
+    root.set_visible(false);
+    let mut modal_style = make_panel_style(Color::from_rgba(0.32, 0.88, 1.0, 0.85));
+    modal_style.set_bg_color(Color::from_rgba(0.05, 0.08, 0.13, 0.98));
+    let mut panel = PanelContainer::new_alloc();
+    panel.add_theme_stylebox_override("panel", &modal_style);
+    panel.set_custom_minimum_size(Vector2::new(440.0, 0.0));
+    let mut margin = MarginContainer::new_alloc();
+    for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"] {
+        margin.add_theme_constant_override(side, 22);
+    }
+    let mut vbox = VBoxContainer::new_alloc();
+    vbox.add_theme_constant_override("separation", 12);
+    margin.add_child(&vbox);
+    panel.add_child(&margin);
+    center.add_child(&panel);
+
+    vbox.add_child(&make_label(
+        "ACCOUNT  —  CONTROL PLANE",
+        18,
+        Color::from_rgb(0.95, 0.98, 1.0),
+        HorizontalAlignment::CENTER,
+    ));
+
+    let mut tabs = HBoxContainer::new_alloc();
+    tabs.add_theme_constant_override("separation", 8);
+    let mut sign_in_tab = make_button("SIGN IN", 30.0);
+    sign_in_tab.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut register_tab = make_button("REGISTER", 30.0);
+    register_tab.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    tabs.add_child(&sign_in_tab);
+    tabs.add_child(&register_tab);
+    vbox.add_child(&tabs);
+
+    let mut username_input = LineEdit::new_alloc();
+    username_input.set_placeholder("username (3-24 chars)");
+    username_input.set_max_length(24);
+    username_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    vbox.add_child(&labeled_row("Username", username_input.clone().upcast()));
+
+    let mut password_input = LineEdit::new_alloc();
+    password_input.set_placeholder("password (min 8 chars)");
+    password_input.set_secret(true);
+    password_input.set_max_length(128);
+    password_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    vbox.add_child(&labeled_row("Password", password_input.clone().upcast()));
+
+    let mut display_name_input = LineEdit::new_alloc();
+    display_name_input.set_placeholder("Optional in-game display name");
+    display_name_input.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
+    display_name_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut display_name_row = labeled_row("Display Name", display_name_input.clone().upcast());
+    display_name_row.set_visible(false);
+    vbox.add_child(&display_name_row);
+
+    let mut insecure_http_warn = make_label(
+        "WARNING: Configured backend URL uses unencrypted http:// on a non-local host. Credentials will be sent in plaintext unless you switch to https://.",
+        11,
+        Color::from_rgb(1.0, 0.45, 0.35),
+        HorizontalAlignment::LEFT,
+    );
+    insecure_http_warn.set_autowrap_mode(AutowrapMode::WORD);
+    insecure_http_warn.set_visible(false);
+    vbox.add_child(&insecure_http_warn);
+
+    let mut allow_insecure_http = CheckButton::new_alloc();
+    allow_insecure_http.set_text("I understand — allow plaintext HTTP auth");
+    allow_insecure_http.set_visible(false);
+    vbox.add_child(&allow_insecure_http);
+
+    let mut feedback_label = make_label(
+        "",
+        12,
+        Color::from_rgb(1.0, 0.78, 0.35),
+        HorizontalAlignment::CENTER,
+    );
+    feedback_label.set_autowrap_mode(AutowrapMode::WORD);
+    vbox.add_child(&feedback_label);
+
+    let mut btn_row = HBoxContainer::new_alloc();
+    btn_row.add_theme_constant_override("separation", 10);
+    let mut cancel_btn = make_button("CANCEL", 34.0);
+    cancel_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut submit_btn = make_button("SIGN IN", 34.0);
+    submit_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    btn_row.add_child(&cancel_btn);
+    btn_row.add_child(&submit_btn);
+    vbox.add_child(&btn_row);
+
+    {
+        let mut h = hud.clone();
+        sign_in_tab.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_auth_modal_mode(false));
+        });
+    }
+    {
+        let mut h = hud.clone();
+        register_tab.signals().pressed().connect(move || {
+            h.bind_mut()
+                .with_menu_shell(|s| s.set_auth_modal_mode(true));
+        });
+    }
+    {
+        let mut h = hud.clone();
+        cancel_btn.signals().pressed().connect(move || {
+            h.bind_mut().close_auth_modal();
+        });
+    }
+    {
+        let mut h = hud;
+        submit_btn.signals().pressed().connect(move || {
+            h.bind_mut().submit_auth_modal();
+        });
+    }
+
+    AuthModal {
+        root,
+        sign_in_tab,
+        register_tab,
+        username_input,
+        password_input,
+        display_name_row,
+        display_name_input,
+        insecure_http_warn,
+        allow_insecure_http,
+        feedback_label,
+        submit_btn,
+        is_register_mode: false,
+    }
 }
 
 fn build_play_screen(
@@ -1049,48 +1518,42 @@ fn build_play_screen(
     root.set_visible(false);
     let mut vbox = make_card(
         &mut center,
-        840.0,
+        1040.0,
         Color::from_rgba(0.25, 0.85, 0.95, 0.65),
-        22,
+        16,
     );
+    vbox.add_theme_constant_override("separation", 8);
 
     let mut top = HBoxContainer::new_alloc();
     top.add_theme_constant_override("separation", 12);
-    let mut back_btn = make_button("← HOME", 32.0);
-    back_btn.set_custom_minimum_size(Vector2::new(100.0, 32.0));
+    let mut back_btn = make_button("← HOME", 30.0);
+    back_btn.set_custom_minimum_size(Vector2::new(100.0, 30.0));
     let mut heading = make_label(
-        "PLAY  —  MODE SELECT & MATCH SETUP",
-        18,
+        "PLAY  —  MATCHMAKING, SERVER BROWSER & LAN",
+        17,
         Color::from_rgb(0.95, 0.98, 1.0),
         HorizontalAlignment::CENTER,
     );
     heading.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    let mut cfg_btn = make_button("SETTINGS", 32.0);
-    cfg_btn.set_custom_minimum_size(Vector2::new(100.0, 32.0));
+    let mut cfg_btn = make_button("SETTINGS", 30.0);
+    cfg_btn.set_custom_minimum_size(Vector2::new(100.0, 30.0));
     top.add_child(&back_btn);
     top.add_child(&heading);
     top.add_child(&cfg_btn);
     vbox.add_child(&top);
 
-    let mut modes_header = make_label(
-        "GAME MODE",
-        12,
-        Color::from_rgb(0.45, 0.92, 1.0),
-        HorizontalAlignment::LEFT,
-    );
-    modes_header.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    vbox.add_child(&modes_header);
+    // Rejoin banner (visible when player has an active in-progress match)
+    let (rejoin_panel, rejoin_label) = build_rejoin_banner(hud.clone(), 6, 26.0);
+    vbox.add_child(&rejoin_panel);
 
+    // Compact Mode + Map + Name selector strip
     let mut modes_row = HBoxContainer::new_alloc();
-    modes_row.add_theme_constant_override("separation", 10);
+    modes_row.add_theme_constant_override("separation", 8);
     let mut mode_buttons = Vec::with_capacity(REGISTERED_MODES.len());
     for mode in REGISTERED_MODES {
-        let mut btn = make_button(
-            &format!("{}\n{}", mode.name, mode.tagline),
-            56.0,
-        );
+        let mut btn = make_button(mode.name, 34.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
-        btn.set_autowrap_mode(AutowrapMode::WORD);
+        btn.set_tooltip_text(mode.tagline);
         btn.add_theme_font_size_override("font_size", 12);
         let mut h = hud.clone();
         let mode_id = i32::from(mode.mode_id);
@@ -1102,71 +1565,135 @@ fn build_play_screen(
     }
     vbox.add_child(&modes_row);
 
-    let mut maps_header = make_label(
-        "MAP SELECT",
-        12,
-        Color::from_rgb(0.45, 0.92, 1.0),
-        HorizontalAlignment::LEFT,
-    );
-    maps_header.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    vbox.add_child(&maps_header);
-
-    let mut maps_row = HBoxContainer::new_alloc();
-    maps_row.add_theme_constant_override("separation", 10);
+    let mut maps_and_name = HBoxContainer::new_alloc();
+    maps_and_name.add_theme_constant_override("separation", 8);
     let mut map_buttons = Vec::with_capacity(REGISTERED_MAPS.len());
     for map in REGISTERED_MAPS {
-        let mut btn = make_button(
-            &format!("{}  [{}]\n{}", map.display_name, map.id, map.tagline),
-            52.0,
-        );
+        let mut btn = make_button(&format!("{} [{}]", map.display_name, map.id), 32.0);
         btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
-        btn.set_autowrap_mode(AutowrapMode::WORD);
+        btn.set_tooltip_text(map.tagline);
         btn.add_theme_font_size_override("font_size", 12);
         let mut h = hud.clone();
         let map_id = map.id;
         btn.signals().pressed().connect(move || {
             h.bind_mut().select_play_map(GString::from(map_id));
         });
-        maps_row.add_child(&btn);
+        maps_and_name.add_child(&btn);
         map_buttons.push((map.id, btn));
     }
-    vbox.add_child(&maps_row);
-
-    let mut name_row = HBoxContainer::new_alloc();
-    name_row.add_theme_constant_override("separation", 10);
-    name_row.add_child(&make_label(
-        "Player Name:",
-        14,
-        Color::from_rgb(0.85, 0.90, 0.96),
-        HorizontalAlignment::LEFT,
-    ));
     let mut name_input = LineEdit::new_alloc();
     name_input.set_text(initial_name);
-    name_input.set_placeholder("Player Name (max 16 chars)");
+    name_input.set_placeholder("Player Name");
     name_input.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
-    name_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    name_row.add_child(&name_input);
-    vbox.add_child(&name_row);
-
-    let mut cols = HBoxContainer::new_alloc();
-    cols.add_theme_constant_override("separation", 16);
+    name_input.set_custom_minimum_size(Vector2::new(210.0, 32.0));
+    maps_and_name.add_child(&name_input);
+    vbox.add_child(&maps_and_name);
 
     let col_border = Color::from_rgba(0.25, 0.85, 0.95, 0.45);
-    let (mut host_panel, mut hm) = make_padded_panel(col_border, 14);
+
+    // Row 1: Matchmaking Queue (left) + Public Server Browser (right)
+    let mut online_cols = HBoxContainer::new_alloc();
+    online_cols.add_theme_constant_override("separation", 12);
+
+    let (mut mm_panel, mut mm_margin) = make_padded_panel(col_border, 10);
+    mm_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut mm_vbox = VBoxContainer::new_alloc();
+    mm_vbox.add_theme_constant_override("separation", 6);
+    mm_vbox.add_child(&make_label(
+        "MATCHMAKING QUEUE  (ONLINE)",
+        13,
+        Color::from_rgb(0.45, 0.95, 1.0),
+        HorizontalAlignment::LEFT,
+    ));
+    let mut mm_reg_row = HBoxContainer::new_alloc();
+    mm_reg_row.add_theme_constant_override("separation", 8);
+    mm_reg_row.add_child(&make_label(
+        "Region:",
+        12,
+        Color::from_rgb(0.82, 0.87, 0.94),
+        HorizontalAlignment::LEFT,
+    ));
+    let mut mm_region_input = LineEdit::new_alloc();
+    mm_region_input.set_text("local");
+    mm_region_input.set_placeholder("local / us-east / eu-west");
+    mm_region_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    mm_reg_row.add_child(&mm_region_input);
+    mm_vbox.add_child(&mm_reg_row);
+
+    let mut mm_status_label = make_label(
+        "Ready to queue for the selected Game Mode.",
+        11,
+        Color::from_rgb(0.76, 0.86, 0.95),
+        HorizontalAlignment::LEFT,
+    );
+    mm_status_label.set_autowrap_mode(AutowrapMode::WORD);
+    mm_status_label.set_custom_minimum_size(Vector2::new(0.0, 38.0));
+    mm_vbox.add_child(&mm_status_label);
+
+    let mm_find_btn = make_button("FIND MATCH", 34.0);
+    mm_vbox.add_child(&mm_find_btn);
+    mm_margin.add_child(&mm_vbox);
+    online_cols.add_child(&mm_panel);
+
+    let (mut browser_panel, mut browser_margin) = make_padded_panel(col_border, 10);
+    browser_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut bv = VBoxContainer::new_alloc();
+    bv.add_theme_constant_override("separation", 6);
+    let mut b_head = HBoxContainer::new_alloc();
+    b_head.add_theme_constant_override("separation", 8);
+    let mut b_title = make_label(
+        "SERVER BROWSER  (PUBLIC LOBBIES)",
+        13,
+        Color::from_rgb(0.45, 0.95, 1.0),
+        HorizontalAlignment::LEFT,
+    );
+    b_title.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut refresh_servers_btn = make_button("REFRESH", 24.0);
+    refresh_servers_btn.set_custom_minimum_size(Vector2::new(82.0, 24.0));
+    b_head.add_child(&b_title);
+    b_head.add_child(&refresh_servers_btn);
+    bv.add_child(&b_head);
+
+    let server_browser_status = make_label(
+        "Press REFRESH to query live servers.",
+        11,
+        Color::from_rgb(0.70, 0.80, 0.90),
+        HorizontalAlignment::LEFT,
+    );
+    bv.add_child(&server_browser_status);
+
+    let mut srv_scroll = ScrollContainer::new_alloc();
+    srv_scroll.set_custom_minimum_size(Vector2::new(0.0, 76.0));
+    srv_scroll.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut server_list_vbox = VBoxContainer::new_alloc();
+    server_list_vbox.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    server_list_vbox.add_theme_constant_override("separation", 4);
+    srv_scroll.add_child(&server_list_vbox);
+    bv.add_child(&srv_scroll);
+
+    browser_margin.add_child(&bv);
+    online_cols.add_child(&browser_panel);
+    vbox.add_child(&online_cols);
+
+    // Row 2: Host Local Match (left) + Direct Connect (right)
+    let mut cols = HBoxContainer::new_alloc();
+    cols.add_theme_constant_override("separation", 12);
+
+    let (mut host_panel, mut hm) = make_padded_panel(col_border, 10);
     host_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
     let mut hv = VBoxContainer::new_alloc();
-    hv.add_theme_constant_override("separation", 8);
+    hv.add_theme_constant_override("separation", 6);
     hv.add_child(&make_label(
-        "HOST MATCH (LISTEN SERVER)",
-        14,
+        "HOST LOCAL MATCH  (LISTEN SERVER)",
+        13,
         Color::from_rgb(0.45, 0.92, 1.0),
         HorizontalAlignment::LEFT,
     ));
 
     let mut host_grid = GridContainer::new_alloc();
-    host_grid.set_columns(2);
-    host_grid.add_theme_constant_override("h_separation", 10);
-    host_grid.add_theme_constant_override("v_separation", 6);
+    host_grid.set_columns(4);
+    host_grid.add_theme_constant_override("h_separation", 8);
+    host_grid.add_theme_constant_override("v_separation", 5);
 
     let mut host_port_input = LineEdit::new_alloc();
     host_port_input.set_text(&NetworkManager::DEFAULT_PORT.to_string());
@@ -1189,26 +1716,26 @@ fn build_play_screen(
     let add_field = |grid: &mut Gd<GridContainer>, label: &str, ctrl: &Gd<Control>| {
         grid.add_child(&make_label(
             label,
-            13,
+            12,
             Color::from_rgb(0.82, 0.87, 0.94),
             HorizontalAlignment::LEFT,
         ));
         grid.add_child(ctrl);
     };
-    add_field(&mut host_grid, "UDP Port", &host_port_input.clone().upcast());
+    add_field(&mut host_grid, "Port", &host_port_input.clone().upcast());
     add_field(
         &mut host_grid,
-        "Score Limit",
+        "Score",
         &score_limit_spin.clone().upcast(),
     );
     add_field(
         &mut host_grid,
-        "Match Time (s)",
+        "Match (s)",
         &match_sec_spin.clone().upcast(),
     );
     add_field(
         &mut host_grid,
-        "Warmup Time (s)",
+        "Warmup (s)",
         &warmup_sec_spin.clone().upcast(),
     );
     add_field(
@@ -1218,26 +1745,26 @@ fn build_play_screen(
     );
     hv.add_child(&host_grid);
 
-    let host_btn = make_button("HOST & PLAY", 38.0);
+    let host_btn = make_button("HOST & PLAY", 34.0);
     hv.add_child(&host_btn);
     hm.add_child(&hv);
     cols.add_child(&host_panel);
 
-    let (mut join_panel, mut jm) = make_padded_panel(col_border, 14);
+    let (mut join_panel, mut jm) = make_padded_panel(col_border, 10);
     join_panel.set_h_size_flags(SizeFlags::EXPAND_FILL);
     let mut jv = VBoxContainer::new_alloc();
-    jv.add_theme_constant_override("separation", 8);
+    jv.add_theme_constant_override("separation", 6);
     jv.add_child(&make_label(
-        "JOIN SERVER",
-        14,
+        "DIRECT CONNECT  (LAN / CUSTOM IP)",
+        13,
         Color::from_rgb(0.45, 0.92, 1.0),
         HorizontalAlignment::LEFT,
     ));
 
     let mut join_grid = GridContainer::new_alloc();
     join_grid.set_columns(2);
-    join_grid.add_theme_constant_override("h_separation", 10);
-    join_grid.add_theme_constant_override("v_separation", 6);
+    join_grid.add_theme_constant_override("h_separation", 8);
+    join_grid.add_theme_constant_override("v_separation", 5);
 
     let mut join_ip_input = LineEdit::new_alloc();
     join_ip_input.set_text(&initial_settings.last_server_ip);
@@ -1258,15 +1785,15 @@ fn build_play_screen(
     jv.add_child(&join_grid);
 
     let mut join_hint = make_label(
-        "Enter the host IP and UDP port to join an active match or dedicated server.",
-        12,
+        "Connect directly by IP & UDP port without using the online control plane.",
+        11,
         Color::from_rgb(0.68, 0.74, 0.83),
         HorizontalAlignment::LEFT,
     );
     join_hint.set_autowrap_mode(AutowrapMode::WORD);
     jv.add_child(&join_hint);
 
-    let join_btn = make_button("JOIN SERVER", 38.0);
+    let join_btn = make_button("JOIN SERVER", 34.0);
     jv.add_child(&join_btn);
     jm.add_child(&jv);
     cols.add_child(&join_panel);
@@ -1275,7 +1802,7 @@ fn build_play_screen(
 
     let mut status_label = make_label(
         "",
-        13,
+        12,
         Color::from_rgb(1.0, 0.78, 0.35),
         HorizontalAlignment::CENTER,
     );
@@ -1294,6 +1821,18 @@ fn build_play_screen(
         let mut h = hud.clone();
         cfg_btn.signals().pressed().connect(move || {
             h.bind_mut().navigate_settings();
+        });
+    }
+    {
+        let mut h = hud.clone();
+        mm_find_btn.signals().pressed().connect(move || {
+            h.bind_mut().mm_toggle_search();
+        });
+    }
+    {
+        let mut h = hud.clone();
+        refresh_servers_btn.signals().pressed().connect(move || {
+            h.bind_mut().servers_refresh();
         });
     }
     {
@@ -1375,9 +1914,16 @@ fn build_play_screen(
 
     PlayScreen {
         root,
+        rejoin_panel,
+        rejoin_label,
         mode_buttons,
         map_buttons,
         name_input,
+        mm_region_input,
+        mm_status_label,
+        mm_find_btn,
+        server_browser_status,
+        server_list_vbox,
         host_port_input,
         score_limit_spin,
         match_sec_spin,
@@ -1581,11 +2127,21 @@ fn build_settings_screen(
 
     // Tab 0: Controls
     let mut p0 = VBoxContainer::new_alloc();
-    p0.add_theme_constant_override("separation", 12);
+    p0.add_theme_constant_override("separation", 10);
     let mut name_input = LineEdit::new_alloc();
     name_input.set_max_length(MAX_PLAYER_NAME_CHARS as i32);
     name_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
     p0.add_child(&labeled_row("Default Player Name", name_input.clone().upcast()));
+
+    let mut backend_url_input = LineEdit::new_alloc();
+    backend_url_input.set_text(&initial.backend_url);
+    backend_url_input.set_placeholder("http://127.0.0.1:8080 or https://api.example.com");
+    backend_url_input.set_max_length(256);
+    backend_url_input.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    p0.add_child(&labeled_row(
+        "Backend API URL",
+        backend_url_input.clone().upcast(),
+    ));
 
     let (sens_row, sens_slider, sens_value) = make_slider_row(
         "Mouse Sensitivity",
@@ -2025,6 +2581,7 @@ fn build_settings_screen(
         tab_pages,
         feedback_label,
         name_input,
+        backend_url_input,
         sens_slider,
         sens_value,
         ads_mode_buttons,

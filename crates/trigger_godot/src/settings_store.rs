@@ -3,7 +3,8 @@ use std::path::Path;
 use trigger_core::{
     AdsMode, CrosshairColor, CrosshairConfig, CrouchMode, DisplayResolution, InputBinding,
     KeybindAction, LeanMode, MAX_CAP_FPS, MIN_CAP_FPS, MsaaQuality, RebindOutcome, UserSettings,
-    WindowModePref, clean_player_name, parse_settings_path_cli_arg, sanitize_server_ip,
+    WindowModePref, clean_player_name, parse_backend_ca_file_cli_arg, parse_backend_url_cli_arg,
+    parse_settings_path_cli_arg, sanitize_backend_url, sanitize_server_ip,
 };
 use godot::classes::display_server::{VSyncMode, WindowMode};
 use godot::classes::file_access::ModeFlags;
@@ -24,6 +25,8 @@ const DEFAULT_SETTINGS_PATH: &str = "user://settings.cfg";
 pub struct SettingsStore {
     settings: UserSettings,
     config_path: String,
+    backend_url_cli_override: Option<String>,
+    backend_ca_file_cli: Option<String>,
     is_headless: bool,
     cli_windowed: bool,
     base: Base<Node>,
@@ -35,6 +38,8 @@ impl INode for SettingsStore {
         Self {
             settings: UserSettings::default(),
             config_path: DEFAULT_SETTINGS_PATH.to_string(),
+            backend_url_cli_override: None,
+            backend_ca_file_cli: None,
             is_headless: false,
             cli_windowed: false,
             base,
@@ -61,6 +66,13 @@ impl INode for SettingsStore {
         if let Some(custom_path) = parse_settings_path_cli_arg(&all_args) {
             self.config_path = custom_path;
         }
+        self.backend_url_cli_override = parse_backend_url_cli_arg(&all_args);
+        self.backend_ca_file_cli = parse_backend_ca_file_cli_arg(&all_args).or_else(|| {
+            std::env::var("TRIGGER_BACKEND_CA_FILE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
         self.load_from_disk();
         self.apply_engine_settings();
@@ -75,6 +87,11 @@ impl SettingsStore {
     #[func]
     pub fn get_config_path(&self) -> GString {
         GString::from(self.config_path.as_str())
+    }
+
+    #[func]
+    pub fn get_backend_url(&self) -> GString {
+        GString::from(self.effective_backend_url().as_str())
     }
 
     #[func]
@@ -314,6 +331,14 @@ impl SettingsStore {
         {
             next.last_server_port = v as u16;
         }
+        if let Some(v) = dict.get("backend_url") {
+            let raw = v.to_string();
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                next.backend_url = sanitize_backend_url(trimmed);
+                self.backend_url_cli_override = None;
+            }
+        }
         if let Some(b) = get_bool("show_netgraph_on_join") {
             next.show_netgraph_on_join = b;
         }
@@ -349,6 +374,16 @@ impl SettingsStore {
 impl SettingsStore {
     pub fn current(&self) -> &UserSettings {
         &self.settings
+    }
+
+    pub fn effective_backend_url(&self) -> String {
+        self.backend_url_cli_override
+            .clone()
+            .unwrap_or_else(|| self.settings.backend_url.clone())
+    }
+
+    pub fn backend_ca_file(&self) -> Option<&str> {
+        self.backend_ca_file_cli.as_deref()
     }
 
     pub fn apply_and_save(&mut self, next: UserSettings) -> bool {

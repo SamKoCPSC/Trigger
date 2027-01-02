@@ -14,9 +14,9 @@ use trigger_core::{
     PacketDelayQueue, PeerGuard, PeerRole, PlayerInputCmd, PlayerSnapshot, ProtocolCodec,
     REGISTERED_MODES, ScoreboardEntry, ServerInputBuffer, ServerMessage, ServerRttTracker,
     SimConfig, SnapshotHistory, StanceKind, SubTickKillTracker, SubTickShot, TEAM_ALPHA,
-    TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map, interpolate_subtick_eye,
-    mode_slug, parse_movement_cli_args, parse_weapons_dir_cli_arg, sanitize_player_name, team_name,
-    wrap_angle,
+    TEAM_BRAVO, TEAM_FFA, TeamId, Vec3, WeaponId, default_map, find_map, format_content_hash_hex,
+    interpolate_subtick_eye, mode_slug, parse_movement_cli_args, parse_weapons_dir_cli_arg,
+    sanitize_player_name, team_name, wrap_angle,
 };
 use godot::classes::base_material_3d::{BlendMode, ShadingMode, Transparency};
 use godot::classes::input::MouseMode;
@@ -34,6 +34,7 @@ use crate::conv::{to_core, to_godot};
 use crate::hud_controller::{DemoTransportSnapshot, HudController, HudStatsSnapshot};
 use crate::network_manager::NetworkManager;
 use crate::player_controller::{CombatStepOutcome, LifeState, PlayerController};
+use crate::server_control_plane::{ControlPlaneAction, ServerControlPlane, unix_now_sec};
 use crate::server_ops_runtime::{
     DemoFileRecorder, OpsLogWriter, StdinCommandPoller, generate_demo_path, load_demo_file,
     resolve_godot_path,
@@ -154,6 +155,7 @@ pub struct GameWorld {
 
     ops_log: Option<OpsLogWriter>,
     stdin_poller: Option<StdinCommandPoller>,
+    control_plane: Option<ServerControlPlane>,
     demo_recorder: Option<DemoFileRecorder>,
     demo_player: Option<DemoPlayer>,
     demo_rmb_look: bool,
@@ -233,6 +235,7 @@ impl INode3D for GameWorld {
             weapon_content: Arc::new(WeaponContentBundle::builtin_default()),
             ops_log: None,
             stdin_poller: None,
+            control_plane: None,
             demo_recorder: None,
             demo_player: None,
             demo_rmb_look: false,
@@ -771,6 +774,26 @@ impl GameWorld {
     }
 
     #[func]
+    pub fn get_weapon_content_hash_hex(&self) -> GString {
+        GString::from(format_content_hash_hex(self.weapon_content.sim.content_hash()).as_str())
+    }
+
+    #[func]
+    pub fn get_server_control_status(&self) -> GString {
+        match &self.control_plane {
+            Some(cp) => GString::from(
+                format!(
+                    "{}:{}",
+                    cp.pool_status().as_str(),
+                    cp.active_match_id().unwrap_or("")
+                )
+                .as_str(),
+            ),
+            None => GString::from("standalone"),
+        }
+    }
+
+    #[func]
     pub fn get_movement_preset(&self) -> GString {
         GString::from(self.movement_config.preset.as_cfg_str())
     }
@@ -1123,11 +1146,32 @@ impl GameWorld {
                 sim_tick_rate,
                 weapon_content_hash,
                 player_name,
+                join_ticket,
             } => {
                 let active_players = self.peer_names.len();
-                let max_players = usize::from(self.net.bind().server_config().max_players);
-                let expected_weapon_hash = self.weapon_content.sim.content_hash();
-                let res = {
+                let (max_players, require_ticket, public_lobby) = {
+                    let n = self.net.bind();
+                    let cfg = n.server_config();
+                    (
+                        usize::from(cfg.max_players),
+                        cfg.require_ticket,
+                        cfg.public_lobby,
+                    )
+                };
+                let res = if self
+                    .control_plane
+                    .as_ref()
+                    .is_some_and(ServerControlPlane::is_tearing_down)
+                {
+                    HandshakeResult::Rejected {
+                        reason: "Match is closing; returning to lobby.".to_string(),
+                    }
+                } else {
+                    let expected_weapon_hash = self.weapon_content.sim.content_hash();
+                    let now_unix = unix_now_sec();
+                    let ticket_ctx = self.control_plane.as_ref().and_then(|cp| {
+                        cp.ticket_validation_context(now_unix, require_ticket, public_lobby)
+                    });
                     let Some(guard) = self.peer_guards.get_mut(&sender_id) else {
                         return;
                     };
@@ -1137,20 +1181,57 @@ impl GameWorld {
                         sim_tick_rate,
                         weapon_content_hash,
                         &player_name,
+                        &join_ticket,
                         active_players,
                         max_players,
                         SimConfig::DEFAULT.tick_rate as u16,
                         expected_weapon_hash,
+                        ticket_ctx.as_ref(),
                     )
                 };
 
                 match res {
-                    HandshakeResult::Accepted { display_name } => {
+                    HandshakeResult::Accepted {
+                        display_name,
+                        account_id,
+                        team_hint,
+                        is_guest,
+                    } => {
                         self.peer_names.insert(sender_id, display_name.clone());
                         self.peer_acked_ticks.insert(sender_id, 0);
-                        let team_id = self
-                            .match_ctrl
-                            .add_peer_auto_team(sender_id, PeerRole::Active);
+                        let team_id = match team_hint {
+                            Some(hint)
+                                if self.match_ctrl.is_team_mode()
+                                    && (hint == TEAM_ALPHA || hint == TEAM_BRAVO) =>
+                            {
+                                self.match_ctrl
+                                    .add_peer_with_team(sender_id, PeerRole::Active, hint);
+                                hint
+                            }
+                            _ => self
+                                .match_ctrl
+                                .add_peer_auto_team(sender_id, PeerRole::Active),
+                        };
+
+                        if let Some(cp) = &mut self.control_plane {
+                            let (stale_peer, restored, pending_slots) = cp.on_authenticated_peer(
+                                sender_id,
+                                account_id,
+                                &display_name,
+                                team_id,
+                                is_guest,
+                            );
+                            if let Some((kills, deaths, score)) = restored {
+                                self.match_ctrl
+                                    .restore_peer_stats(sender_id, kills, deaths, score);
+                                let tr = self.match_ctrl.set_pending_reconnect_slots(pending_slots);
+                                self.handle_match_transition(tr);
+                            }
+                            if let Some(old_peer_id) = stale_peer {
+                                self.kick_peer(old_peer_id, "Signed in from another connection.");
+                            }
+                        }
+
                         self.log_ops(OpsLogEvent::PeerJoined {
                             peer_id: sender_id,
                             name: display_name.clone(),
@@ -1554,6 +1635,16 @@ impl GameWorld {
         self.peer_rejoin_ready_tick.remove(&peer_id);
         self.server_input_buffers.remove(&peer_id);
         self.rtt_tracker.remove_peer(peer_id);
+        if let Some(cp) = &mut self.control_plane {
+            let board = self.match_ctrl.sorted_scoreboard();
+            cp.sync_ledger_from_scoreboard(&board);
+            let in_live = self.match_ctrl.phase() == MatchPhase::Live;
+            if let Some(pending_slots) = cp.on_peer_disconnected(peer_id, in_live, unix_now_sec())
+            {
+                let grace_tr = self.match_ctrl.set_pending_reconnect_slots(pending_slots);
+                self.handle_match_transition(grace_tr);
+            }
+        }
         let transition = self.match_ctrl.remove_peer(peer_id);
 
         if let Some(name) = self.peer_names.remove(&peer_id) {
@@ -1637,6 +1728,8 @@ impl GameWorld {
             }
             if is_dedicated {
                 self.stdin_poller = Some(StdinCommandPoller::spawn());
+                let mut parent = self.base().clone().upcast::<Node>();
+                self.control_plane = ServerControlPlane::try_attach(&mut parent, &srv_cfg);
             }
             self.log_ops(OpsLogEvent::ServerStarted {
                 server_name: srv_cfg.server_name.clone(),
@@ -1670,12 +1763,19 @@ impl GameWorld {
         self.session = SessionState::ClientHandshaking;
         self.hud.bind_mut().set_lobby_status("Handshaking...");
         if !self.suppress_auto_hello {
-            let player_name = self.net.bind().local_player_name().to_string();
+            let (player_name, join_ticket) = {
+                let mut net = self.net.bind_mut();
+                (
+                    net.local_player_name().to_string(),
+                    net.take_pending_join_ticket(),
+                )
+            };
             let hello = ProtocolCodec::encode_client(&ClientMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 sim_tick_rate: SimConfig::DEFAULT.tick_rate as u16,
                 weapon_content_hash: self.weapon_content.sim.content_hash(),
                 player_name,
+                join_ticket,
             });
             self.net
                 .bind_mut()
@@ -1726,6 +1826,68 @@ impl GameWorld {
                 if !line.trim().is_empty() {
                     let output = self.execute_admin_command_str(&line);
                     godot_print!("[Admin] {output}");
+                }
+            }
+        }
+
+        // 0a. Drive dedicated-server control-plane heartbeats, assignments, grace expirations, and result retries.
+        if self.control_plane.is_some() {
+            let srv_cfg = self.net.bind().server_config().clone();
+            let active_map = self.active_map_id().to_string();
+            let active_mode = self.match_ctrl.config().mode_id;
+            let player_count = self.peer_names.len();
+            let weapon_hash = self.weapon_content.sim.content_hash();
+            let board = self.match_ctrl.sorted_scoreboard();
+            let actions = if let Some(cp) = &mut self.control_plane {
+                cp.sync_ledger_from_scoreboard(&board);
+                cp.step(
+                    now_ms_u64,
+                    unix_now_sec(),
+                    &srv_cfg,
+                    &active_map,
+                    active_mode,
+                    player_count,
+                    weapon_hash,
+                )
+            } else {
+                Vec::new()
+            };
+            for action in actions {
+                match action {
+                    ControlPlaneAction::ApplyAssignment {
+                        match_id,
+                        map_id,
+                        mode_id,
+                    } => {
+                        let msg = self.switch_map_and_mode(&map_id, mode_id);
+                        let prepared_ok = self.active_map_id().eq_ignore_ascii_case(&map_id)
+                            && self.match_ctrl.config().mode_id == mode_id;
+                        godot_print!(
+                            "[ControlPlane] Prepared assignment '{match_id}' (ok={prepared_ok}): {msg}"
+                        );
+                        if let Some(cp) = &mut self.control_plane {
+                            cp.on_assignment_prepared(prepared_ok);
+                        }
+                    }
+                    ControlPlaneAction::CancelMatch { reason } => {
+                        let remote_ids: Vec<i64> = self.peer_guards.keys().copied().collect();
+                        for pid in remote_ids {
+                            self.kick_peer(pid, &reason);
+                        }
+                        self.match_ctrl.reset_all();
+                        self.broadcast_match_state();
+                        self.broadcast_scoreboard();
+                    }
+                    ControlPlaneAction::UpdatePendingReconnectSlots(count) => {
+                        let tr = self.match_ctrl.set_pending_reconnect_slots(count);
+                        self.handle_match_transition(tr);
+                    }
+                    ControlPlaneAction::ShutdownAfterDrain => {
+                        if self.pending_shutdown_ticks.is_none() {
+                            godot_print!("[ControlPlane] Drain complete — shutting down cleanly.");
+                            self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                        }
+                    }
                 }
             }
         }
@@ -2637,6 +2799,7 @@ impl GameWorld {
         self.demo_player = None;
         self.demo_rmb_look = false;
         self.stdin_poller = None;
+        self.control_plane = None;
         self.pending_shutdown_ticks = None;
         self.ops_log = None;
         for (_, mut player) in self.players.drain() {
@@ -2816,6 +2979,9 @@ impl GameWorld {
                 self.broadcast_scoreboard();
             }
             MatchTransition::EnteredLive => {
+                if let Some(cp) = &mut self.control_plane {
+                    cp.on_entered_live(unix_now_sec());
+                }
                 self.log_ops(OpsLogEvent::MatchPhaseChanged {
                     phase: "LIVE".to_string(),
                     outcome: "none".to_string(),
@@ -2823,7 +2989,11 @@ impl GameWorld {
                 self.send_killfeed("Match is LIVE!");
                 self.broadcast_match_state();
             }
-            MatchTransition::EnteredPostMatch { outcome } => {
+            MatchTransition::EnteredPostMatch { outcome, reason } => {
+                if let Some(cp) = &mut self.control_plane {
+                    let board = self.match_ctrl.sorted_scoreboard();
+                    cp.on_entered_post_match(outcome, reason, &board, unix_now_sec());
+                }
                 let summary = match outcome {
                     MatchOutcome::PlayerWin { peer_id } => {
                         format!("MATCH OVER — {} WINS!", self.display_name_for(peer_id))
@@ -2842,6 +3012,18 @@ impl GameWorld {
                 self.broadcast_scoreboard();
             }
             MatchTransition::ReturnedToWarmup => {
+                // N6/H1: On a matchmade server, kick all remaining peers immediately at the end of
+                // PostMatch so players never flash into a new Warmup and the server returns to Idle
+                // only once player_count == 0 and result delivery finishes.
+                if let Some(cp) = &mut self.control_plane
+                    && cp.on_post_match_finished()
+                {
+                    let remote_ids: Vec<i64> = self.peer_guards.keys().copied().collect();
+                    for pid in remote_ids {
+                        self.kick_peer(pid, "Match finished — returning to lobby.");
+                    }
+                    return;
+                }
                 self.reset_active_players_for_round();
                 self.log_ops(OpsLogEvent::MatchPhaseChanged {
                     phase: "WARMUP".to_string(),
@@ -3120,6 +3302,20 @@ impl GameWorld {
                 ),
                 None => "Demo recorder is idle.".to_string(),
             },
+            AdminCommand::Drain => {
+                if let Some(cp) = &mut self.control_plane {
+                    let ready_now = cp.request_drain(self.peer_names.len());
+                    if ready_now {
+                        self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                        "Server is idle; draining complete — shutting down cleanly.".to_string()
+                    } else {
+                        "Server draining — will exit once current match and result upload complete.".to_string()
+                    }
+                } else {
+                    self.pending_shutdown_ticks = Some(DISCONNECT_GRACE_TICKS);
+                    "Standalone server drain requested — initiating shutdown.".to_string()
+                }
+            }
             AdminCommand::Quit => {
                 let remote_ids: Vec<i64> = self.peer_guards.keys().copied().collect();
                 for peer_id in remote_ids {
