@@ -311,15 +311,19 @@ fn auth_refresh_reuse_revocation_guest_rate_limit_and_http_guards() {
     stream.read_to_string(&mut te_resp).unwrap();
     assert!(te_resp.starts_with("HTTP/1.1 400"), "expected 400 on TE, got: {te_resp}");
 
-    // 5. Brute-force rate limiting -> 429 without starving /healthz
+    // 5. Brute-force rate limiting -> 429 without starving /healthz, including dual-XFF spoofing (H4)
     let limited = start_test_backend(":memory:", 3);
     let laddr = limited.addr();
-    for _ in 0..3 {
+    for idx in 0..3 {
+        let spoofed = format!("203.0.113.{}", idx + 1);
         let (code, _) = raw_http(
             laddr,
             "POST",
             "/api/v1/auth/login",
-            &[("X-Forwarded-For", "198.51.100.77")],
+            &[
+                ("X-Forwarded-For", &spoofed),
+                ("X-Forwarded-For", "198.51.100.77"),
+            ],
             &json!({"username": "nobody", "password": "wrongpassword"}).to_string(),
         );
         assert_eq!(code, 401);
@@ -328,7 +332,10 @@ fn auth_refresh_reuse_revocation_guest_rate_limit_and_http_guards() {
         laddr,
         "POST",
         "/api/v1/auth/login",
-        &[("X-Forwarded-For", "198.51.100.77")],
+        &[
+            ("X-Forwarded-For", "203.0.113.99"),
+            ("X-Forwarded-For", "198.51.100.77"),
+        ],
         &json!({"username": "nobody", "password": "wrongpassword"}).to_string(),
     );
     assert_eq!(code, 429);
@@ -582,7 +589,31 @@ fn two_phase_matchmaking_restart_persistence_forfeit_and_abuse_guards() {
     let backend2 = start_test_backend(&db_str, 50);
     let addr2 = backend2.addr();
 
-    // Abuse checks: fake match_id -> 404, unissued participant -> 400
+    // M6: Re-registering live srv-1 immediately after backend restart is rejected with 409 Conflict!
+    let (st, _) = raw_http(
+        addr2,
+        "POST",
+        "/api/v1/servers/register",
+        &[("X-Trigger-Server-Secret", TEST_SERVER_SECRET)],
+        &json!({
+            "server_id": "srv-1",
+            "server_name": "Hijacker",
+            "region": "local",
+            "public_host": "127.0.0.1",
+            "public_port": 17799,
+            "map_id": "arena",
+            "mode_id": MODE_TEAM_DEATHMATCH,
+            "max_players": 8,
+            "protocol_version": PROTOCOL_VERSION,
+            "weapon_content_hash_hex": hash_hex,
+            "require_ticket": true,
+            "public_lobby": true
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 409, "M6: live srv-1 must not be hijackable after restart");
+
+    // Abuse checks: fake match_id -> 404, unissued participant -> 400, duplicate participant -> 400 (L3)
     let (st, _) = raw_http(
         addr2,
         "POST",
@@ -639,6 +670,53 @@ fn two_phase_matchmaking_restart_persistence_forfeit_and_abuse_guards() {
     );
     assert_eq!(st, 400);
 
+    // L3: Duplicate participant account_id -> 400 (not 500)
+    let (st, _) = raw_http(
+        addr2,
+        "POST",
+        &format!("/api/v1/matches/{match_id}/result"),
+        &[
+            ("X-Trigger-Server-Id", "srv-1"),
+            ("X-Trigger-Server-Token", &srv_token),
+        ],
+        &json!({
+            "match_id": match_id,
+            "server_id": "srv-1",
+            "map_id": "arena",
+            "mode_id": MODE_TEAM_DEATHMATCH,
+            "winner_account_id": alice_id,
+            "winner_team_id": 1,
+            "duration_sec": 120,
+            "end_reason": "score_limit",
+            "participants": [
+                {
+                    "account_id": alice_id,
+                    "display_name": "alice_mm",
+                    "is_guest": false,
+                    "team_id": 1,
+                    "kills": 5,
+                    "deaths": 2,
+                    "score": 5,
+                    "won": true,
+                    "abandoned": false
+                },
+                {
+                    "account_id": alice_id,
+                    "display_name": "alice_mm",
+                    "is_guest": false,
+                    "team_id": 1,
+                    "kills": 5,
+                    "deaths": 2,
+                    "score": 5,
+                    "won": true,
+                    "abandoned": false
+                }
+            ]
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 400);
+
     // Legitimate result post after backend restart succeeds (and duplicate post is idempotent 200)!
     let result_body = json!({
         "match_id": match_id,
@@ -688,6 +766,42 @@ fn two_phase_matchmaking_restart_persistence_forfeit_and_abuse_guards() {
     );
     assert_eq!(st, 200, "post-restart result failed: {res1}");
     assert_eq!(res1["recorded"], true);
+
+    // H1: A late in-flight InMatch heartbeat for the finalized match MUST NOT reopen it!
+    let (st, _) = raw_http(
+        addr2,
+        "POST",
+        "/api/v1/servers/heartbeat",
+        &[
+            ("X-Trigger-Server-Id", "srv-1"),
+            ("X-Trigger-Server-Token", &srv_token),
+        ],
+        &json!({
+            "server_id": "srv-1",
+            "status": "in_match",
+            "map_id": "arena",
+            "mode_id": MODE_TEAM_DEATHMATCH,
+            "player_count": 2,
+            "max_players": 8,
+            "protocol_version": PROTOCOL_VERSION,
+            "weapon_content_hash_hex": hash_hex,
+            "active_match_id": match_id,
+            "require_ticket": true,
+            "public_lobby": true
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        backend2
+            .app()
+            .store
+            .get_assignment(&match_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AssignmentState::Finalized
+    );
 
     let (st, res_dup) = raw_http(
         addr2,

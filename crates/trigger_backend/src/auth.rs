@@ -229,6 +229,49 @@ impl<S: AccountStore> LocalAuthProvider<S> {
             refresh_expires_at: Some(refresh_exp),
         })
     }
+
+    fn issue_guest_session(
+        &self,
+        account_id: &str,
+        username: &str,
+        display_name: &str,
+        now_unix: u64,
+    ) -> Result<AuthSession, AuthError> {
+        let access_exp = now_unix.saturating_add(ACCESS_TOKEN_TTL_SEC);
+        let access_claims = JwtClaims {
+            sub: account_id.to_string(),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            is_guest: true,
+            typ: "access".to_string(),
+            iat: now_unix,
+            exp: access_exp,
+        };
+        let access_token = sign_hs256_jwt(&access_claims, &self.jwt_secret)?;
+
+        let refresh_exp = now_unix.saturating_add(GUEST_REFRESH_TOKEN_TTL_SEC);
+        let refresh_claims = JwtClaims {
+            sub: account_id.to_string(),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            is_guest: true,
+            typ: "guest_refresh".to_string(),
+            iat: now_unix,
+            exp: refresh_exp,
+        };
+        let guest_refresh = sign_hs256_jwt(&refresh_claims, &self.jwt_secret)?;
+
+        Ok(AuthSession {
+            account_id: account_id.to_string(),
+            username: username.to_string(),
+            display_name: display_name.to_string(),
+            is_guest: true,
+            access_token,
+            access_expires_at: access_exp,
+            refresh_token: Some(guest_refresh),
+            refresh_expires_at: Some(refresh_exp),
+        })
+    }
 }
 
 fn validate_username(raw: &str) -> Result<String, AuthError> {
@@ -378,7 +421,7 @@ impl<S: AccountStore> AuthProvider for LocalAuthProvider<S> {
         } else if let Some(rt) = refresh_token.map(str::trim).filter(|s| !s.is_empty()) {
             let hash = sha256_hex(rt.as_bytes());
             self.store
-                .revoke_refresh_token(&hash)
+                .revoke_refresh_token(&hash, account_id)
                 .map_err(|e| AuthError::Internal(e.to_string()))?;
         }
         Ok(())
@@ -425,50 +468,5 @@ impl<S: AccountStore> AuthProvider for LocalAuthProvider<S> {
             ));
         }
         Ok(claims)
-    }
-}
-
-impl<S: AccountStore> LocalAuthProvider<S> {
-    fn issue_guest_session(
-        &self,
-        account_id: &str,
-        username: &str,
-        display_name: &str,
-        now_unix: u64,
-    ) -> Result<AuthSession, AuthError> {
-        let access_exp = now_unix.saturating_add(ACCESS_TOKEN_TTL_SEC);
-        let access_claims = JwtClaims {
-            sub: account_id.to_string(),
-            username: username.to_string(),
-            display_name: display_name.to_string(),
-            is_guest: true,
-            typ: "access".to_string(),
-            iat: now_unix,
-            exp: access_exp,
-        };
-        let access_token = sign_hs256_jwt(&access_claims, &self.jwt_secret)?;
-
-        let refresh_exp = now_unix.saturating_add(GUEST_REFRESH_TOKEN_TTL_SEC);
-        let refresh_claims = JwtClaims {
-            sub: account_id.to_string(),
-            username: username.to_string(),
-            display_name: display_name.to_string(),
-            is_guest: true,
-            typ: "guest_refresh".to_string(),
-            iat: now_unix,
-            exp: refresh_exp,
-        };
-        let guest_refresh = sign_hs256_jwt(&refresh_claims, &self.jwt_secret)?;
-
-        Ok(AuthSession {
-            account_id: account_id.to_string(),
-            username: username.to_string(),
-            display_name: display_name.to_string(),
-            is_guest: true,
-            access_token,
-            access_expires_at: access_exp,
-            refresh_token: Some(guest_refresh),
-            refresh_expires_at: Some(refresh_exp),
-        })
     }
 }

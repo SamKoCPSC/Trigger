@@ -47,6 +47,23 @@ struct ActivePlayerSlot {
     last_poll_unix: u64,
 }
 
+impl ActivePlayerSlot {
+    fn into_priority_entry(self, queued_at_unix: u64, last_poll_unix: u64) -> QueueEntry {
+        QueueEntry {
+            account_id: self.account_id,
+            display_name: self.display_name,
+            is_guest: self.is_guest,
+            mode_id: self.mode_id,
+            region: self.region,
+            protocol_version: self.protocol_version,
+            weapon_content_hash_hex: self.weapon_content_hash_hex,
+            queued_at_unix,
+            last_poll_unix,
+            priority: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveMatch {
     match_id: String,
@@ -279,27 +296,32 @@ impl<S: StatsStore> MatchmakerService<S> {
             .update_assignment_state(match_id, AssignmentState::Cancelled, now_unix)
             .map_err(|e| AllocError::Internal(e.to_string()))?;
 
+        let no_show_accounts: Vec<String> = assignment
+            .expected_accounts
+            .iter()
+            .filter(|acc| !present_accounts.iter().any(|p| p == *acc))
+            .cloned()
+            .collect();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event": "match_cancelled_no_show",
+                "match_id": match_id,
+                "server_id": server_id,
+                "present_accounts": present_accounts,
+                "no_show_accounts": no_show_accounts,
+                "ts": now_unix,
+            })
+        );
+
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = Self::remove_match_locked(&mut st, match_id) {
             for slot in m.players {
                 if present_accounts.iter().any(|id| id == &slot.account_id)
                     && !st.queue.iter().any(|q| q.account_id == slot.account_id)
                 {
-                    st.queue.insert(
-                        0,
-                        QueueEntry {
-                            account_id: slot.account_id,
-                            display_name: slot.display_name,
-                            is_guest: slot.is_guest,
-                            mode_id: slot.mode_id,
-                            region: slot.region,
-                            protocol_version: slot.protocol_version,
-                            weapon_content_hash_hex: slot.weapon_content_hash_hex,
-                            queued_at_unix: now_unix,
-                            last_poll_unix: now_unix,
-                            priority: true,
-                        },
-                    );
+                    st.queue
+                        .insert(0, slot.into_priority_entry(now_unix, now_unix));
                 }
             }
         }
@@ -434,21 +456,8 @@ impl<S: StatsStore> MatchmakerService<S> {
             if now_unix.saturating_sub(slot.last_poll_unix) <= self.queue_poll_ttl_sec
                 && !st.queue.iter().any(|q| q.account_id == slot.account_id)
             {
-                st.queue.insert(
-                    0,
-                    QueueEntry {
-                        account_id: slot.account_id,
-                        display_name: slot.display_name,
-                        is_guest: slot.is_guest,
-                        mode_id: slot.mode_id,
-                        region: slot.region,
-                        protocol_version: slot.protocol_version,
-                        weapon_content_hash_hex: slot.weapon_content_hash_hex,
-                        queued_at_unix: now_unix,
-                        last_poll_unix: slot.last_poll_unix,
-                        priority: true,
-                    },
-                );
+                let last_poll = slot.last_poll_unix;
+                st.queue.insert(0, slot.into_priority_entry(now_unix, last_poll));
             }
         }
     }
@@ -485,6 +494,7 @@ impl<S: StatsStore> MatchmakerService<S> {
                 &region,
                 protocol_version,
                 &hash_hex,
+                self.mm_min_players,
                 now_unix,
             );
             let Some(first_server) = idle_servers.first() else {
@@ -492,7 +502,7 @@ impl<S: StatsStore> MatchmakerService<S> {
             };
 
             let mode_max: usize = 16;
-            let cap = mode_max.min(usize::from(first_server.max_players)).max(self.mm_min_players);
+            let cap = mode_max.min(usize::from(first_server.max_players));
             let oldest_wait = now_unix.saturating_sub(st.queue[indices[0]].queued_at_unix);
             // Wait up to mm_fill_wait_sec unless we already filled the lobby cap.
             if indices.len() < cap && oldest_wait < self.mm_fill_wait_sec {

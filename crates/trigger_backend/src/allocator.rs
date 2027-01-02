@@ -38,6 +38,30 @@ struct PoolServer {
 }
 
 impl PoolServer {
+    fn is_fresh(&self, now_unix: u64, timeout_sec: u64) -> bool {
+        now_unix.saturating_sub(self.last_seen_unix) <= timeout_sec
+    }
+
+    fn is_idle_compatible(
+        &self,
+        target_region: &str,
+        protocol_version: u16,
+        target_hash: &str,
+        min_players: usize,
+        now_unix: u64,
+        timeout_sec: u64,
+    ) -> bool {
+        self.is_fresh(now_unix, timeout_sec)
+            && self.status == ServerPoolStatus::Idle
+            && self.player_count == 0
+            && usize::from(self.max_players) >= min_players
+            && self.pending_assignment.is_none()
+            && self.active_match_id.is_none()
+            && self.protocol_version == protocol_version
+            && self.weapon_content_hash_hex == target_hash
+            && (target_region.is_empty() || target_region == "any" || self.region == target_region)
+    }
+
     fn to_public_info(&self) -> PublicServerInfo {
         PublicServerInfo {
             server_id: self.server_id.clone(),
@@ -100,19 +124,10 @@ impl<S: StatsStore> WarmPoolAllocator<S> {
         )))
     }
 
-    pub fn get_server_endpoint(&self, server_id: &str, now_unix: u64) -> Option<(String, u16)> {
-        let map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        let srv = map.get(server_id)?;
-        if now_unix.saturating_sub(srv.last_seen_unix) > self.heartbeat_timeout_sec {
-            return None;
-        }
-        Some((srv.public_host.clone(), srv.public_port))
-    }
-
     pub fn is_open_public_lobby(&self, server_id: &str, now_unix: u64) -> Option<PublicServerInfo> {
         let map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
         let srv = map.get(server_id)?;
-        if now_unix.saturating_sub(srv.last_seen_unix) > self.heartbeat_timeout_sec {
+        if !srv.is_fresh(now_unix, self.heartbeat_timeout_sec) {
             return None;
         }
         if !srv.public_lobby
@@ -163,9 +178,20 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         let public_host = self.resolve_public_host(req.public_host.as_deref(), peer_ip)?;
 
         let mut map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(server_id)
-            && now_unix.saturating_sub(existing.last_seen_unix) <= self.heartbeat_timeout_sec
-        {
+        let active_in_memory = map
+            .get(server_id)
+            .is_some_and(|existing| existing.is_fresh(now_unix, self.heartbeat_timeout_sec));
+        // M6: Also check SQLite registered_servers after a backend restart so a live server's
+        // token_hash cannot be hijacked before its next heartbeat arrives.
+        let active_in_store = !active_in_memory
+            && self
+                .store
+                .get_registered_server(server_id)
+                .map_err(|e| AllocError::Internal(e.to_string()))?
+                .is_some_and(|rec| {
+                    now_unix.saturating_sub(rec.last_seen_at) <= self.heartbeat_timeout_sec
+                });
+        if active_in_memory || active_in_store {
             return Err(AllocError::Conflict(format!(
                 "server_id '{server_id}' is currently active and cannot be re-registered until its heartbeat expires."
             )));
@@ -180,6 +206,8 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
             .upsert_registered_server(&RegisteredServerRecord {
                 server_id: server_id.to_string(),
                 token_hash,
+                public_host: public_host.clone(),
+                public_port: req.public_port,
                 registered_at: now_unix,
                 last_seen_at: now_unix,
             })
@@ -257,47 +285,62 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         let _ = self.store.touch_registered_server(&req.server_id, now_unix);
 
         let mut map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        let srv = match map.get_mut(&req.server_id) {
-            Some(existing) => existing,
-            None => {
-                // Rehydrate server entry transparently after a backend restart!
-                let public_host = self
-                    .resolve_public_host(req.public_host.as_deref(), peer_ip)
-                    .unwrap_or_else(|_| peer_ip.to_string());
-                let public_port = req.public_port.unwrap_or(7777);
-                map.insert(
-                    req.server_id.clone(),
-                    PoolServer {
-                        server_id: req.server_id.clone(),
-                        server_name: req
-                            .server_name
-                            .clone()
-                            .unwrap_or_else(|| req.server_id.clone()),
-                        region: req
-                            .region
-                            .clone()
-                            .unwrap_or_else(|| "local".to_string())
-                            .to_ascii_lowercase(),
-                        public_host,
-                        public_port,
-                        status,
-                        map_id: sanitize_map_id(&req.map_id).to_string(),
-                        mode_id: req.mode_id,
-                        player_count: req.player_count,
-                        max_players: req.max_players.clamp(1, 32),
-                        protocol_version: req.protocol_version,
-                        weapon_content_hash_hex: req.weapon_content_hash_hex.to_ascii_lowercase(),
-                        require_ticket: req.require_ticket,
-                        public_lobby: req.public_lobby,
-                        last_seen_unix: now_unix,
-                        active_match_id: req.active_match_id.clone(),
-                        pending_assignment: None,
-                        pending_cancel_match_id: None,
-                    },
-                );
-                map.get_mut(&req.server_id).unwrap()
-            }
-        };
+        if !map.contains_key(&req.server_id) {
+            // H5: Rehydrate transparently after backend restart using either a validated request
+            // public_host or the validated endpoint persisted in SQLite (never unvalidated peer_ip).
+            let persisted = self
+                .store
+                .get_registered_server(&req.server_id)
+                .map_err(|e| AllocError::Internal(e.to_string()))?;
+            let host_override = req
+                .public_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    persisted
+                        .as_ref()
+                        .map(|r| r.public_host.as_str())
+                        .filter(|s| !s.is_empty())
+                });
+            let public_host = self.resolve_public_host(host_override, peer_ip)?;
+            let public_port = req
+                .public_port
+                .filter(|&p| p != 0)
+                .or_else(|| persisted.as_ref().map(|r| r.public_port).filter(|&p| p != 0))
+                .unwrap_or(7777);
+            map.insert(
+                req.server_id.clone(),
+                PoolServer {
+                    server_id: req.server_id.clone(),
+                    server_name: req
+                        .server_name
+                        .clone()
+                        .unwrap_or_else(|| req.server_id.clone()),
+                    region: req
+                        .region
+                        .clone()
+                        .unwrap_or_else(|| "local".to_string())
+                        .to_ascii_lowercase(),
+                    public_host,
+                    public_port,
+                    status,
+                    map_id: String::new(),
+                    mode_id: 0,
+                    player_count: 0,
+                    max_players: 1,
+                    protocol_version: 0,
+                    weapon_content_hash_hex: String::new(),
+                    require_ticket: false,
+                    public_lobby: false,
+                    last_seen_unix: now_unix,
+                    active_match_id: None,
+                    pending_assignment: None,
+                    pending_cancel_match_id: None,
+                },
+            );
+        }
+        let srv = map.get_mut(&req.server_id).expect("server inserted above");
 
         // Server is authoritative for its own status & live state.
         srv.status = status;
@@ -324,9 +367,12 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
             } else {
                 AssignmentState::Reserved
             };
-            let _ = self
-                .store
-                .update_assignment_state(&pending.match_id, target_state, now_unix);
+            let _ = self.store.transition_assignment_for_server(
+                &pending.match_id,
+                &srv.server_id,
+                target_state,
+                now_unix,
+            );
             confirmed = Some(ConfirmedReservation {
                 match_id: pending.match_id.clone(),
                 server_id: srv.server_id.clone(),
@@ -339,9 +385,14 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         } else if status == ServerPoolStatus::InMatch
             && let Some(ref mid) = req.active_match_id
         {
-            let _ = self
-                .store
-                .update_assignment_state(mid, AssignmentState::InMatch, now_unix);
+            // H1: Guarded transition prevents late heartbeats from reopening finalized/cancelled
+            // matches or mutating another server's assignment row.
+            let _ = self.store.transition_assignment_for_server(
+                mid,
+                &srv.server_id,
+                AssignmentState::InMatch,
+                now_unix,
+            );
         } else if status == ServerPoolStatus::Idle && req.active_match_id.is_none() {
             // N5 cleanup: if server returned to Idle without finalizing an InMatch assignment, mark Unreported.
             if let Ok(unreported) = self
@@ -376,7 +427,7 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         let mut out: Vec<PublicServerInfo> = map
             .values()
             .filter(|s| {
-                now_unix.saturating_sub(s.last_seen_unix) <= self.heartbeat_timeout_sec
+                s.is_fresh(now_unix, self.heartbeat_timeout_sec)
                     && s.status != ServerPoolStatus::Draining
                     && s.public_lobby
             })
@@ -389,7 +440,7 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
     fn get_public_server(&self, server_id: &str, now_unix: u64) -> Option<PublicServerInfo> {
         let map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
         let s = map.get(server_id)?;
-        if now_unix.saturating_sub(s.last_seen_unix) > self.heartbeat_timeout_sec {
+        if !s.is_fresh(now_unix, self.heartbeat_timeout_sec) {
             return None;
         }
         Some(s.to_public_info())
@@ -400,6 +451,7 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         region: &str,
         protocol_version: u16,
         weapon_content_hash_hex: &str,
+        min_players: usize,
         now_unix: u64,
     ) -> Vec<PublicServerInfo> {
         let target_region = region.trim().to_ascii_lowercase();
@@ -408,16 +460,14 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
         let mut out: Vec<PublicServerInfo> = map
             .values()
             .filter(|s| {
-                now_unix.saturating_sub(s.last_seen_unix) <= self.heartbeat_timeout_sec
-                    && s.status == ServerPoolStatus::Idle
-                    && s.player_count == 0
-                    && s.pending_assignment.is_none()
-                    && s.active_match_id.is_none()
-                    && s.protocol_version == protocol_version
-                    && s.weapon_content_hash_hex == target_hash
-                    && (target_region.is_empty()
-                        || target_region == "any"
-                        || s.region == target_region)
+                s.is_idle_compatible(
+                    &target_region,
+                    protocol_version,
+                    &target_hash,
+                    min_players,
+                    now_unix,
+                    self.heartbeat_timeout_sec,
+                )
             })
             .map(PoolServer::to_public_info)
             .collect();
@@ -438,21 +488,20 @@ impl<S: StatsStore> ServerAllocator for WarmPoolAllocator<S> {
     ) -> Result<Option<PendingAllocation>, AllocError> {
         let target_region = region.trim().to_ascii_lowercase();
         let target_hash = weapon_content_hash_hex.trim().to_ascii_lowercase();
+        let needed_players = expected_accounts.len();
 
         let mut map = self.servers.lock().unwrap_or_else(|e| e.into_inner());
         let chosen_id = map
             .values()
             .filter(|s| {
-                now_unix.saturating_sub(s.last_seen_unix) <= self.heartbeat_timeout_sec
-                    && s.status == ServerPoolStatus::Idle
-                    && s.player_count == 0
-                    && s.pending_assignment.is_none()
-                    && s.active_match_id.is_none()
-                    && s.protocol_version == protocol_version
-                    && s.weapon_content_hash_hex == target_hash
-                    && (target_region.is_empty()
-                        || target_region == "any"
-                        || s.region == target_region)
+                s.is_idle_compatible(
+                    &target_region,
+                    protocol_version,
+                    &target_hash,
+                    needed_players,
+                    now_unix,
+                    self.heartbeat_timeout_sec,
+                )
             })
             .map(|s| s.server_id.clone())
             .min();

@@ -123,6 +123,8 @@ pub enum RecordResultOutcome {
 pub struct RegisteredServerRecord {
     pub server_id: String,
     pub token_hash: String,
+    pub public_host: String,
+    pub public_port: u16,
     pub registered_at: u64,
     pub last_seen_at: u64,
 }
@@ -138,7 +140,7 @@ pub trait AccountStore: Send + Sync {
         token_hash: &str,
         now_unix: u64,
     ) -> Result<RefreshConsumeOutcome, StoreError>;
-    fn revoke_refresh_token(&self, token_hash: &str) -> Result<(), StoreError>;
+    fn revoke_refresh_token(&self, token_hash: &str, account_id: &str) -> Result<(), StoreError>;
     fn revoke_refresh_family(&self, family_id: &str) -> Result<(), StoreError>;
     fn revoke_refresh_tokens_for_account(&self, account_id: &str) -> Result<(), StoreError>;
 }
@@ -156,6 +158,14 @@ pub trait StatsStore: Send + Sync {
     fn update_assignment_state(
         &self,
         match_id: &str,
+        state: AssignmentState,
+        now_unix: u64,
+    ) -> Result<(), StoreError>;
+    /// Guarded heartbeat transition: only updates `pending`/`reserved` rows owned by `server_id`.
+    fn transition_assignment_for_server(
+        &self,
+        match_id: &str,
+        server_id: &str,
         state: AssignmentState,
         now_unix: u64,
     ) -> Result<(), StoreError>;
@@ -620,6 +630,7 @@ pub trait ServerAllocator: Send + Sync {
         region: &str,
         protocol_version: u16,
         weapon_content_hash_hex: &str,
+        min_players: usize,
         now_unix: u64,
     ) -> Vec<PublicServerInfo>;
     #[allow(clippy::too_many_arguments)]

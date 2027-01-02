@@ -71,10 +71,10 @@ Weapons are loaded dynamically at startup from `config/weapons/` (override with 
      }
      ```
    - Pass `--trusted-proxies=127.0.0.1,::1` (or your proxy's private IP) so per-IP rate limiting trusts `X-Forwarded-For` only from your reverse proxy and cannot be spoofed by arbitrary peers.
-   - On non-loopback binds (e.g., `--bind=0.0.0.0:8080`), `trigger_backend` **fails closed** unless `--jwt-secret`, `--ticket-secret`, and `--server-secret` (or their `TRIGGER_*_SECRET` / `TRIGGER_*_SECRET_FILE` equivalents) are all explicitly configured and at least 32 bytes long.
+   - On non-loopback binds (e.g., `--bind=0.0.0.0:8080`), `trigger_backend` **fails closed** unless `TRIGGER_JWT_SECRET`, `TRIGGER_TICKET_SECRET`, and `TRIGGER_BACKEND_SECRET` (or their `*_FILE` equivalents: `TRIGGER_JWT_SECRET_FILE`, `TRIGGER_TICKET_SECRET_FILE`, `TRIGGER_BACKEND_SECRET_FILE`) are all explicitly configured and at least 32 bytes long. Secrets are loaded only via environment variables or secret files—never CLI flags—so they do not leak in `ps` / `/proc`.
    - Clients and dedicated servers verify TLS certificates strictly via Godot's native `HTTPRequest`. For local/staging self-signed CAs, pass `--backend-ca-file=/path/to/ca.pem` (or `TRIGGER_BACKEND_CA_FILE`) instead of disabling TLS verification.
 3. **Dedicated Server Registration & Remapped UDP Ports**:
-   - Configure `[control_plane]` in `server.cfg` or CLI flags: `--backend-url=https://api.example.com --server-id=us-east-01 --region=us-east --public-host=play.example.com --public-port=27015 --require-ticket --public-lobby`, plus `TRIGGER_SERVER_SECRET_FILE` and `TRIGGER_TICKET_SECRET_FILE`.
+   - Configure `[control_plane]` in `server.cfg` or CLI flags: `--backend-url=https://api.example.com --server-id=us-east-01 --region=us-east --public-host=play.example.com --public-port=27015 --require-ticket --public-lobby`, plus `TRIGGER_BACKEND_SECRET_FILE` and `TRIGGER_TICKET_SECRET_FILE`.
    - When deploying behind NAT/Docker/Kubernetes port remapping, set `--public-host` and `--public-port` to the external address/port clients dial while `--port` binds the container's local UDP socket.
 4. **SQLite WAL Backups & Operations**:
    - Never copy a live SQLite database with plain `cp` while `trigger_backend` is writing in WAL mode. Take consistent online snapshots with `sqlite3 trigger_backend.db ".backup /backups/trigger.db"` or `VACUUM INTO '/backups/trigger.db'`.
@@ -83,7 +83,7 @@ Weapons are loaded dynamically at startup from `config/weapons/` (override with 
    - Issue `drain` on a dedicated server's stdin before rolling updates or host maintenance. The server immediately heartbeats `status = draining` so the allocator stops assigning new matches, waits for any live match to finish and upload its result, and exits cleanly once idle.
    - Set Docker/Kubernetes `stop_grace_period` / `terminationGracePeriodSeconds` to at least `max_match_duration + 60s` so draining servers are never SIGKILLed mid-match.
 6. **Asymmetric Ticket Upgrade Path (Ed25519)**:
-   - By default, `trigger_core::ticket_crypto` signs join tickets with HMAC-SHA256 using a shared `ticket_secret` so `trigger_core` remains zero-dependency. Forks operating untrusted community dedicated servers can swap `sign_join_ticket` / `verify_join_ticket` to Ed25519 (holding the private key only on `trigger_backend` and distributing only the public key to game servers) without changing the wire protocol or `JoinTicketClaims` JSON schema.
+   - By default, `trigger_core::ticket_crypto` signs join tickets with HMAC-SHA256 using a shared `ticket_secret` so `trigger_core` remains zero-dependency. Forks operating untrusted community dedicated servers can swap `sign_join_ticket` / `verify_join_ticket` to Ed25519 (holding the private key only on `trigger_backend` and distributing only the public key to game servers) without changing the wire protocol or `JoinTicketClaims` compact binary payload format.
 
 ---
 

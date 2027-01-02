@@ -34,25 +34,24 @@ pub fn sanitize_backend_url(raw: &str) -> String {
 /// Returns `true` if `url` uses plain `http://` to a non-loopback host (meaning credentials would
 /// cross the network in plaintext unless guarded or switched to `https://`).
 pub fn is_insecure_non_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.trim().strip_prefix("http://") else {
+    let trimmed = url.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
         return false;
-    };
+    }
+    let rest = &trimmed[7..];
     let authority = rest.split('/').next().unwrap_or("");
-    let host_part = if let Some(after_at) = authority.rsplit_once('@').map(|(_, h)| h) {
-        after_at
-    } else {
-        authority
-    };
+    let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if let Some(bracketed) = host_part.strip_prefix('[') {
         bracketed.split(']').next().unwrap_or("")
     } else {
         host_part.split(':').next().unwrap_or("")
     };
-    let lower = host.to_ascii_lowercase();
-    !(lower == "localhost"
-        || lower == "::1"
-        || lower == "127.0.0.1"
-        || lower.starts_with("127."))
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Formats a 64-bit content hash (such as `WeaponRegistry::content_hash()`) as 16 lowercase hex chars.

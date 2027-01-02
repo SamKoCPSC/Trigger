@@ -1163,6 +1163,37 @@ fn make_button(text: &str, min_height: f32) -> Gd<Button> {
     btn
 }
 
+fn build_rejoin_banner(
+    hud: Gd<HudController>,
+    padding: i32,
+    btn_height: f32,
+) -> (Gd<PanelContainer>, Gd<Label>) {
+    let (mut panel, mut margin) =
+        make_padded_panel(Color::from_rgba(1.0, 0.78, 0.24, 0.85), padding);
+    panel.set_visible(false);
+    let mut row = HBoxContainer::new_alloc();
+    row.add_theme_constant_override("separation", 10);
+    let mut label = make_label(
+        "ACTIVE MATCH IN PROGRESS",
+        12,
+        Color::from_rgb(1.0, 0.86, 0.35),
+        HorizontalAlignment::LEFT,
+    );
+    label.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut rejoin_btn = make_button("REJOIN MATCH", btn_height);
+    rejoin_btn.set_custom_minimum_size(Vector2::new(132.0, btn_height));
+    row.add_child(&label);
+    row.add_child(&rejoin_btn);
+    margin.add_child(&row);
+    {
+        let mut h = hud;
+        rejoin_btn.signals().pressed().connect(move || {
+            h.bind_mut().mm_rejoin_match();
+        });
+    }
+    (panel, label)
+}
+
 fn build_home_screen(
     parent: &mut Gd<Control>,
     hud: Gd<HudController>,
@@ -1228,31 +1259,18 @@ fn build_home_screen(
     refresh_prof_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
     let mut sign_out_btn = make_button("SIGN OUT", 26.0);
     sign_out_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    let mut sign_out_all_btn = make_button("SIGN OUT ALL", 26.0);
+    sign_out_all_btn.set_h_size_flags(SizeFlags::EXPAND_FILL);
     signed_in_row.add_child(&refresh_prof_btn);
     signed_in_row.add_child(&sign_out_btn);
+    signed_in_row.add_child(&sign_out_all_btn);
     acct_vbox.add_child(&signed_in_row);
 
     acct_margin.add_child(&acct_vbox);
     vbox.add_child(&acct_panel);
 
     // Active-Match Rejoin Banner (hidden unless backend reports an in-progress match)
-    let (mut rejoin_panel, mut rejoin_margin) =
-        make_padded_panel(Color::from_rgba(1.0, 0.78, 0.24, 0.85), 8);
-    rejoin_panel.set_visible(false);
-    let mut rejoin_row = HBoxContainer::new_alloc();
-    rejoin_row.add_theme_constant_override("separation", 10);
-    let mut rejoin_label = make_label(
-        "ACTIVE MATCH IN PROGRESS",
-        12,
-        Color::from_rgb(1.0, 0.86, 0.35),
-        HorizontalAlignment::LEFT,
-    );
-    rejoin_label.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    let mut rejoin_btn = make_button("REJOIN MATCH", 28.0);
-    rejoin_btn.set_custom_minimum_size(Vector2::new(132.0, 28.0));
-    rejoin_row.add_child(&rejoin_label);
-    rejoin_row.add_child(&rejoin_btn);
-    rejoin_margin.add_child(&rejoin_row);
+    let (rejoin_panel, rejoin_label) = build_rejoin_banner(hud.clone(), 8, 28.0);
     vbox.add_child(&rejoin_panel);
 
     let profile = make_label(
@@ -1314,8 +1332,8 @@ fn build_home_screen(
     }
     {
         let mut h = hud.clone();
-        rejoin_btn.signals().pressed().connect(move || {
-            h.bind_mut().mm_rejoin_match();
+        sign_out_all_btn.signals().pressed().connect(move || {
+            h.bind_mut().auth_sign_out(true);
         });
     }
     {
@@ -1517,23 +1535,7 @@ fn build_play_screen(
     vbox.add_child(&top);
 
     // Rejoin banner (visible when player has an active in-progress match)
-    let (mut rejoin_panel, mut rejoin_margin) =
-        make_padded_panel(Color::from_rgba(1.0, 0.78, 0.24, 0.85), 6);
-    rejoin_panel.set_visible(false);
-    let mut rejoin_row = HBoxContainer::new_alloc();
-    rejoin_row.add_theme_constant_override("separation", 10);
-    let mut rejoin_label = make_label(
-        "ACTIVE MATCH IN PROGRESS",
-        12,
-        Color::from_rgb(1.0, 0.86, 0.35),
-        HorizontalAlignment::LEFT,
-    );
-    rejoin_label.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    let mut rejoin_btn = make_button("REJOIN MATCH", 26.0);
-    rejoin_btn.set_custom_minimum_size(Vector2::new(132.0, 26.0));
-    rejoin_row.add_child(&rejoin_label);
-    rejoin_row.add_child(&rejoin_btn);
-    rejoin_margin.add_child(&rejoin_row);
+    let (rejoin_panel, rejoin_label) = build_rejoin_banner(hud.clone(), 6, 26.0);
     vbox.add_child(&rejoin_panel);
 
     // Compact Mode + Map + Name selector strip
@@ -1811,12 +1813,6 @@ fn build_play_screen(
         let mut h = hud.clone();
         cfg_btn.signals().pressed().connect(move || {
             h.bind_mut().navigate_settings();
-        });
-    }
-    {
-        let mut h = hud.clone();
-        rejoin_btn.signals().pressed().connect(move || {
-            h.bind_mut().mm_rejoin_match();
         });
     }
     {

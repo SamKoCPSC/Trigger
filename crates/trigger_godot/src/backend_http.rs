@@ -24,6 +24,16 @@ pub struct HttpOutcome {
     pub error_detail: String,
 }
 
+impl HttpOutcome {
+    pub fn is_ok(&self) -> bool {
+        self.transport_ok && (200..300).contains(&self.status_code)
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.transport_ok && self.status_code == 401
+    }
+}
+
 /// Non-blocking single-flight Godot `HttpRequest` wrapper with native TLS and optional custom CA bundle.
 pub struct HttpSlot {
     node: Gd<HttpRequest>,
@@ -145,6 +155,10 @@ impl HttpSlot {
     pub fn cancel(&mut self) {
         self.node.cancel_request();
         *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn drain(&self) -> Vec<HttpOutcome> {

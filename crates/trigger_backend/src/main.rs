@@ -5,51 +5,29 @@ use std::time::Duration;
 use serde_json::json;
 use trigger_backend::{BackendApp, BackendConfig, RunningBackend, unix_now};
 
+fn exit_startup_error(msg: &str) -> ! {
+    eprintln!(
+        "{}",
+        json!({
+            "event": "startup_error",
+            "error": msg,
+            "ts": unix_now(),
+        })
+    );
+    std::process::exit(2);
+}
+
+fn start_backend(args: &[String]) -> Result<RunningBackend, String> {
+    let config = BackendConfig::from_args_and_env(args)?;
+    let app = BackendApp::open(config)?;
+    RunningBackend::start(app)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let config = match BackendConfig::from_args_and_env(&args) {
-        Ok(cfg) => cfg,
-        Err(msg) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "event": "startup_error",
-                    "error": msg,
-                    "ts": unix_now(),
-                })
-            );
-            std::process::exit(2);
-        }
-    };
-
-    let app = match BackendApp::open(config) {
-        Ok(app) => app,
-        Err(msg) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "event": "startup_error",
-                    "error": msg,
-                    "ts": unix_now(),
-                })
-            );
-            std::process::exit(2);
-        }
-    };
-
-    let running = match RunningBackend::start(app) {
+    let running = match start_backend(&args) {
         Ok(r) => r,
-        Err(msg) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "event": "startup_error",
-                    "error": msg,
-                    "ts": unix_now(),
-                })
-            );
-            std::process::exit(2);
-        }
+        Err(msg) => exit_startup_error(&msg),
     };
 
     let shutdown_flag = running.shutdown_flag();

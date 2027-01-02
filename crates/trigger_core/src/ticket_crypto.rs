@@ -410,12 +410,11 @@ pub fn verify_join_ticket(
     if secret.is_empty() {
         return Err(TicketError::EmptySecret);
     }
-    if token.is_empty() || token.len() > MAX_JOIN_TICKET_BYTES {
-        return Err(if token.is_empty() {
-            TicketError::Malformed
-        } else {
-            TicketError::TooLarge
-        });
+    if token.is_empty() {
+        return Err(TicketError::Malformed);
+    }
+    if token.len() > MAX_JOIN_TICKET_BYTES {
+        return Err(TicketError::TooLarge);
     }
     let (payload_b64, sig_b64) = token.split_once('.').ok_or(TicketError::Malformed)?;
     if payload_b64.is_empty() || sig_b64.is_empty() || sig_b64.contains('.') {

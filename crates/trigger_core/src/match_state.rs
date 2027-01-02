@@ -1180,13 +1180,16 @@ impl<R: GameModeRules> MatchController<R> {
         let effective_live = active.saturating_add(self.pending_reconnect_slots);
         match self.phase {
             MatchPhase::Countdown if active < min_players => self.enter_warmup(),
-            MatchPhase::Live if effective_live == 0 => self.enter_warmup(),
-            MatchPhase::Live if effective_live < min_players && min_players >= 2 => {
-                let outcome =
+            MatchPhase::Live if min_players >= 2 && effective_live < min_players => {
+                let outcome = if active == 0 {
+                    MatchOutcome::Draw
+                } else {
                     self.rules
-                        .evaluate_winner(&self.peers, &self.team_scores, &self.config, true);
+                        .evaluate_winner(&self.peers, &self.team_scores, &self.config, true)
+                };
                 self.enter_post_match(outcome, MatchEndReason::Forfeit)
             }
+            MatchPhase::Live if effective_live == 0 => self.enter_warmup(),
             _ => MatchTransition::None,
         }
     }

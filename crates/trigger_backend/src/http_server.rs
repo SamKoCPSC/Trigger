@@ -81,8 +81,8 @@ impl BackendApp {
     }
 
     pub fn handle_request(&self, req: &mut Request, now_unix: u64) -> (u16, String) {
-        // 1. Enforce strict header size cap (8 KiB) and reject Transfer-Encoding (request smuggling protection).
-        let mut header_bytes = 0usize;
+        // 1. Enforce strict header size cap (8 KiB, including request line) and reject Transfer-Encoding.
+        let mut header_bytes = req.method().as_str().len() + req.url().len() + 12;
         for h in req.headers() {
             let name = h.field.as_str().as_str();
             let val = h.value.as_str();
@@ -99,14 +99,18 @@ impl BackendApp {
         }
 
         let tcp_peer_ip: Option<IpAddr> = req.remote_addr().map(|a| a.ip());
-        let xff = get_header(req, "x-forwarded-for");
+        // H4: Coalesce all X-Forwarded-For headers in wire order per RFC 7230 §3.2.2 so a client
+        // cannot spoof an earlier XFF header ahead of a proxy-appended header.
+        let xff = get_joined_header(req, "x-forwarded-for");
         let client_ip = resolve_client_ip(tcp_peer_ip, xff.as_deref(), &self.config.trusted_proxies);
 
         let method = req.method().clone();
         let raw_url = req.url().to_string();
         let path = raw_url.split('?').next().unwrap_or(&raw_url);
 
-        let (status, body) = self.dispatch(&method, path, &client_ip, req, now_unix);
+        let (status, body) = self
+            .dispatch(&method, path, &client_ip, req, now_unix)
+            .unwrap_or_else(|err| err);
 
         if self.log_requests {
             println!(
@@ -125,6 +129,18 @@ impl BackendApp {
         (status, body)
     }
 
+    fn require_auth_rate_limit(
+        &self,
+        client_ip: &str,
+        now_unix: u64,
+    ) -> Result<(), (u16, String)> {
+        if self.rate_limiter.check_and_record(client_ip, now_unix) {
+            Ok(())
+        } else {
+            Err((429, json_error("Too many auth requests; try again later.")))
+        }
+    }
+
     fn dispatch(
         &self,
         method: &Method,
@@ -132,114 +148,77 @@ impl BackendApp {
         client_ip: &str,
         req: &mut Request,
         now_unix: u64,
-    ) -> (u16, String) {
+    ) -> Result<(u16, String), (u16, String)> {
         match (method, path) {
-            (Method::Get, "/healthz") => (200, json!({ "ok": true }).to_string()),
+            (Method::Get, "/healthz") => Ok((200, json!({ "ok": true }).to_string())),
             (Method::Get, "/readyz") => match self.store.ping() {
-                Ok(()) => (200, json!({ "ready": true }).to_string()),
-                Err(e) => (
+                Ok(()) => Ok((200, json!({ "ready": true }).to_string())),
+                Err(e) => Ok((
                     503,
                     json!({ "ready": false, "error": e.to_string() }).to_string(),
-                ),
+                )),
             },
 
             (Method::Post, "/api/v1/auth/register") => {
-                if !self.rate_limiter.check_and_record(client_ip, now_unix) {
-                    return (429, json_error("Too many auth requests; try again later."));
-                }
-                let body: RegisterRequest = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.auth.register(body, now_unix) {
-                    Ok(session) => ok_json(&session),
-                    Err(e) => auth_err_response(e),
-                }
+                self.require_auth_rate_limit(client_ip, now_unix)?;
+                let body: RegisterRequest = read_json_body(req)?;
+                self.auth
+                    .register(body, now_unix)
+                    .map(|s| ok_json(&s))
+                    .map_err(auth_err_response)
             }
 
             (Method::Post, "/api/v1/auth/login") => {
-                if !self.rate_limiter.check_and_record(client_ip, now_unix) {
-                    return (429, json_error("Too many auth requests; try again later."));
-                }
-                let body: LoginRequest = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.auth.login(body, now_unix) {
-                    Ok(session) => ok_json(&session),
-                    Err(e) => auth_err_response(e),
-                }
+                self.require_auth_rate_limit(client_ip, now_unix)?;
+                let body: LoginRequest = read_json_body(req)?;
+                self.auth
+                    .login(body, now_unix)
+                    .map(|s| ok_json(&s))
+                    .map_err(auth_err_response)
             }
 
             (Method::Post, "/api/v1/auth/refresh") => {
-                if !self.rate_limiter.check_and_record(client_ip, now_unix) {
-                    return (429, json_error("Too many auth requests; try again later."));
-                }
-                let body: RefreshBody = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.auth.refresh(&body.refresh_token, now_unix) {
-                    Ok(session) => ok_json(&session),
-                    Err(e) => auth_err_response(e),
-                }
+                self.require_auth_rate_limit(client_ip, now_unix)?;
+                let body: RefreshBody = read_json_body(req)?;
+                self.auth
+                    .refresh(&body.refresh_token, now_unix)
+                    .map(|s| ok_json(&s))
+                    .map_err(auth_err_response)
             }
 
             (Method::Post, "/api/v1/auth/logout") => {
-                let claims = match self.require_bearer(req, now_unix) {
-                    Ok(c) => c,
-                    Err(resp) => return resp,
-                };
-                let body: LogoutBody = match read_optional_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.auth.logout(
-                    &claims.sub,
-                    body.refresh_token.as_deref(),
-                    body.all_sessions,
-                ) {
-                    Ok(()) => (200, json!({ "ok": true }).to_string()),
-                    Err(e) => auth_err_response(e),
-                }
+                let claims = self.require_bearer(req, now_unix)?;
+                let body: LogoutBody = read_optional_json_body(req)?;
+                self.auth
+                    .logout(
+                        &claims.sub,
+                        body.refresh_token.as_deref(),
+                        body.all_sessions,
+                    )
+                    .map(|()| (200, json!({ "ok": true }).to_string()))
+                    .map_err(auth_err_response)
             }
 
             (Method::Post, "/api/v1/auth/guest") => {
-                if !self.rate_limiter.check_and_record(client_ip, now_unix) {
-                    return (429, json_error("Too many auth requests; try again later."));
-                }
-                let body: GuestBody = match read_optional_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self
-                    .auth
+                self.require_auth_rate_limit(client_ip, now_unix)?;
+                let body: GuestBody = read_optional_json_body(req)?;
+                self.auth
                     .create_guest(body.display_name.as_deref(), now_unix)
-                {
-                    Ok(session) => ok_json(&session),
-                    Err(e) => auth_err_response(e),
-                }
+                    .map(|s| ok_json(&s))
+                    .map_err(auth_err_response)
             }
 
             (Method::Post, "/api/v1/auth/guest/refresh") => {
-                if !self.rate_limiter.check_and_record(client_ip, now_unix) {
-                    return (429, json_error("Too many auth requests; try again later."));
-                }
-                let body: RefreshBody = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.auth.refresh_guest(&body.refresh_token, now_unix) {
-                    Ok(session) => ok_json(&session),
-                    Err(e) => auth_err_response(e),
-                }
+                self.require_auth_rate_limit(client_ip, now_unix)?;
+                let body: RefreshBody = read_json_body(req)?;
+                self.auth
+                    .refresh_guest(&body.refresh_token, now_unix)
+                    .map(|s| ok_json(&s))
+                    .map_err(auth_err_response)
             }
 
             (Method::Get, "/api/v1/profile/me") => {
-                let claims = match self.require_bearer(req, now_unix) {
-                    Ok(c) => c,
-                    Err(resp) => return resp,
-                };
+                let claims = self.require_bearer(req, now_unix)?;
                 if claims.is_guest {
                     let dto = PlayerProfileStatsDto {
                         account_id: claims.sub,
@@ -254,55 +233,43 @@ impl BackendApp {
                         matches_played: 0,
                         recent_matches: Vec::new(),
                     };
-                    return ok_json(&dto);
+                    return Ok(ok_json(&dto));
                 }
                 match self.store.get_profile_stats(&claims.sub, 10) {
-                    Ok(Some(stats)) => ok_json(&PlayerProfileStatsDto::from(stats)),
-                    Ok(None) => (404, json_error("Account not found.")),
-                    Err(e) => (500, json_error(&e.to_string())),
+                    Ok(Some(stats)) => Ok(ok_json(&PlayerProfileStatsDto::from(stats))),
+                    Ok(None) => Err((404, json_error("Account not found."))),
+                    Err(e) => Err((500, json_error(&e.to_string()))),
                 }
             }
 
             (Method::Post, "/api/v1/matchmaking/queue") => {
-                let claims = match self.require_bearer(req, now_unix) {
-                    Ok(c) => c,
-                    Err(resp) => return resp,
-                };
-                let body: QueueJoinBody = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.matchmaker.enqueue(
-                    &claims,
-                    body.mode_id,
-                    &body.region,
-                    body.protocol_version,
-                    &body.weapon_content_hash_hex,
-                    now_unix,
-                ) {
-                    Ok(status) => ok_json(&status),
-                    Err(e) => alloc_err_response(e),
-                }
+                let claims = self.require_bearer(req, now_unix)?;
+                let body: QueueJoinBody = read_json_body(req)?;
+                self.matchmaker
+                    .enqueue(
+                        &claims,
+                        body.mode_id,
+                        &body.region,
+                        body.protocol_version,
+                        &body.weapon_content_hash_hex,
+                        now_unix,
+                    )
+                    .map(|st| ok_json(&st))
+                    .map_err(alloc_err_response)
             }
 
             (Method::Get, "/api/v1/matchmaking/status") => {
-                let claims = match self.require_bearer(req, now_unix) {
-                    Ok(c) => c,
-                    Err(resp) => return resp,
-                };
-                match self.matchmaker.poll_status(&claims, now_unix) {
-                    Ok(status) => ok_json(&status),
-                    Err(e) => alloc_err_response(e),
-                }
+                let claims = self.require_bearer(req, now_unix)?;
+                self.matchmaker
+                    .poll_status(&claims, now_unix)
+                    .map(|st| ok_json(&st))
+                    .map_err(alloc_err_response)
             }
 
             (Method::Delete, "/api/v1/matchmaking/queue") => {
-                let claims = match self.require_bearer(req, now_unix) {
-                    Ok(c) => c,
-                    Err(resp) => return resp,
-                };
+                let claims = self.require_bearer(req, now_unix)?;
                 let removed = self.matchmaker.leave_queue(&claims.sub);
-                (200, json!({ "ok": true, "removed": removed }).to_string())
+                Ok((200, json!({ "ok": true, "removed": removed }).to_string()))
             }
 
             (Method::Get, "/api/v1/servers") => {
@@ -313,61 +280,51 @@ impl BackendApp {
                     .into_iter()
                     .map(PublicServerInfoDto::from)
                     .collect();
-                (200, json!({ "servers": servers }).to_string())
+                Ok((200, json!({ "servers": servers }).to_string()))
             }
 
             (Method::Post, "/api/v1/servers/register") => {
                 let Some(secret) = get_header(req, "x-trigger-server-secret") else {
-                    return (401, json_error("Missing X-Trigger-Server-Secret header."));
+                    return Err((401, json_error("Missing X-Trigger-Server-Secret header.")));
                 };
                 if !constant_time_eq(secret.as_bytes(), self.config.server_secret.as_bytes()) {
-                    return (403, json_error("Invalid X-Trigger-Server-Secret."));
+                    return Err((403, json_error("Invalid X-Trigger-Server-Secret.")));
                 }
-                let body: ServerRegisterRequest = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
-                match self.allocator.register_server(body, client_ip, now_unix) {
-                    Ok(resp) => ok_json(&resp),
-                    Err(e) => alloc_err_response(e),
-                }
+                let body: ServerRegisterRequest = read_json_body(req)?;
+                self.allocator
+                    .register_server(body, client_ip, now_unix)
+                    .map(|resp| ok_json(&resp))
+                    .map_err(alloc_err_response)
             }
 
             (Method::Post, "/api/v1/servers/heartbeat") => {
-                let server_id = match self.require_server_auth(req) {
-                    Ok(id) => id,
-                    Err(resp) => return resp,
-                };
-                let body: ServerHeartbeatRequest = match read_json_body(req) {
-                    Ok(v) => v,
-                    Err((code, msg)) => return (code, json_error(&msg)),
-                };
+                let server_id = self.require_server_auth(req)?;
+                let body: ServerHeartbeatRequest = read_json_body(req)?;
                 if body.server_id != server_id {
-                    return (
+                    return Err((
                         403,
                         json_error("Heartbeat server_id does not match X-Trigger-Server-Id."),
-                    );
+                    ));
                 }
                 let parsed_status = ServerPoolStatus::from_str_opt(&body.status);
                 let active_mid = body.active_match_id.clone();
 
-                match self.allocator.heartbeat(body, client_ip, now_unix) {
-                    Ok((resp, confirmed)) => {
-                        if let Some(conf) = confirmed {
-                            self.matchmaker
-                                .on_server_confirmed_reservation(conf, now_unix);
-                        }
-                        if let Some(st) = parsed_status {
-                            self.matchmaker.on_server_heartbeat_status(
-                                &server_id,
-                                st,
-                                active_mid.as_deref(),
-                            );
-                        }
-                        ok_json(&resp)
-                    }
-                    Err(e) => alloc_err_response(e),
+                let (resp, confirmed) = self
+                    .allocator
+                    .heartbeat(body, client_ip, now_unix)
+                    .map_err(alloc_err_response)?;
+                if let Some(conf) = confirmed {
+                    self.matchmaker
+                        .on_server_confirmed_reservation(conf, now_unix);
                 }
+                if let Some(st) = parsed_status {
+                    self.matchmaker.on_server_heartbeat_status(
+                        &server_id,
+                        st,
+                        active_mid.as_deref(),
+                    );
+                }
+                Ok(ok_json(&resp))
             }
 
             _ => self.dispatch_dynamic(method, path, req, now_unix),
@@ -380,7 +337,7 @@ impl BackendApp {
         path: &str,
         req: &mut Request,
         now_unix: u64,
-    ) -> (u16, String) {
+    ) -> Result<(u16, String), (u16, String)> {
         // POST /api/v1/servers/{server_id}/join
         if *method == Method::Post
             && let Some(rest) = path.strip_prefix("/api/v1/servers/")
@@ -388,17 +345,12 @@ impl BackendApp {
             && !server_id.is_empty()
             && !server_id.contains('/')
         {
-            let claims = match self.require_bearer(req, now_unix) {
-                Ok(c) => c,
-                Err(resp) => return resp,
-            };
-            return match self
+            let claims = self.require_bearer(req, now_unix)?;
+            return self
                 .matchmaker
                 .issue_lobby_ticket(server_id, &claims, now_unix)
-            {
-                Ok(resp) => ok_json(&resp),
-                Err(e) => alloc_err_response(e),
-            };
+                .map(|resp| ok_json(&resp))
+                .map_err(alloc_err_response);
         }
 
         // POST /api/v1/matches/{match_id}/cancel
@@ -408,23 +360,13 @@ impl BackendApp {
             && !match_id.is_empty()
             && !match_id.contains('/')
         {
-            let server_id = match self.require_server_auth(req) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-            let body: CancelMatchBody = match read_optional_json_body(req) {
-                Ok(v) => v,
-                Err((code, msg)) => return (code, json_error(&msg)),
-            };
-            return match self.matchmaker.cancel_match_no_show(
-                match_id,
-                &server_id,
-                &body.present_accounts,
-                now_unix,
-            ) {
-                Ok(()) => (200, json!({ "ok": true, "cancelled": true }).to_string()),
-                Err(e) => alloc_err_response(e),
-            };
+            let server_id = self.require_server_auth(req)?;
+            let body: CancelMatchBody = read_optional_json_body(req)?;
+            return self
+                .matchmaker
+                .cancel_match_no_show(match_id, &server_id, &body.present_accounts, now_unix)
+                .map(|()| (200, json!({ "ok": true, "cancelled": true }).to_string()))
+                .map_err(alloc_err_response);
         }
 
         // POST /api/v1/matches/{match_id}/result
@@ -434,48 +376,44 @@ impl BackendApp {
             && !match_id.is_empty()
             && !match_id.contains('/')
         {
-            let server_id = match self.require_server_auth(req) {
-                Ok(id) => id,
-                Err(resp) => return resp,
-            };
-            let dto: MatchResultReportDto = match read_json_body(req) {
-                Ok(v) => v,
-                Err((code, msg)) => return (code, json_error(&msg)),
-            };
+            let server_id = self.require_server_auth(req)?;
+            let dto: MatchResultReportDto = read_json_body(req)?;
             if dto.match_id != match_id {
-                return (
+                return Err((
                     400,
                     json_error("Body match_id does not match URL match_id."),
-                );
+                ));
             }
             if dto.server_id != server_id {
-                return (
+                return Err((
                     403,
                     json_error("Body server_id does not match X-Trigger-Server-Id."),
-                );
+                ));
             }
-            let report: MatchResultReport = match dto.try_into() {
-                Ok(r) => r,
-                Err(msg) => return (400, json_error(&msg)),
-            };
+            let report: MatchResultReport = dto
+                .try_into()
+                .map_err(|msg: String| (400, json_error(&msg)))?;
             return match self.store.record_match_result(&report, now_unix) {
                 Ok(RecordResultOutcome::Recorded) => {
                     self.matchmaker.on_match_finalized(match_id);
-                    (200, json!({ "ok": true, "recorded": true }).to_string())
+                    Ok((200, json!({ "ok": true, "recorded": true }).to_string()))
                 }
                 Ok(RecordResultOutcome::AlreadyRecorded) => {
                     self.matchmaker.on_match_finalized(match_id);
-                    (200, json!({ "ok": true, "recorded": false, "duplicate": true }).to_string())
+                    Ok((
+                        200,
+                        json!({ "ok": true, "recorded": false, "duplicate": true }).to_string(),
+                    ))
                 }
-                Err(StoreError::NotFound(m)) => (404, json_error(&m)),
-                Err(StoreError::Forbidden(m)) => (403, json_error(&m)),
-                Err(StoreError::Conflict(m)) => (409, json_error(&m)),
-                Err(StoreError::InvalidInput(m)) => (400, json_error(&m)),
-                Err(e) => (500, json_error(&e.to_string())),
+                Err(StoreError::NotFound(m)) => Err((404, json_error(&m))),
+                Err(StoreError::Forbidden(m)) => Err((403, json_error(&m))),
+                Err(StoreError::Conflict(m)) => Err((409, json_error(&m))),
+                Err(StoreError::InvalidInput(m)) => Err((400, json_error(&m))),
+                Err(e) => Err((500, json_error(&e.to_string()))),
             };
         }
 
-        (404, json_error("Endpoint not found."))
+        Err((404, json_error("Endpoint not found.")))
     }
 
     fn require_bearer(
@@ -653,16 +591,41 @@ fn get_header(req: &Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().trim().to_string())
 }
 
+fn get_joined_header(req: &Request, name: &str) -> Option<String> {
+    let vals: Vec<&str> = req
+        .headers()
+        .iter()
+        .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.join(", "))
+    }
+}
+
 fn read_bounded_body(req: &mut Request) -> Result<Vec<u8>, (u16, String)> {
+    if req.body_length().is_some_and(|n| n > MAX_HTTP_BODY_BYTES) {
+        return Err((
+            413,
+            json_error(&format!(
+                "Request body exceeds {MAX_HTTP_BODY_BYTES} byte limit."
+            )),
+        ));
+    }
     let mut buf = Vec::new();
     let mut limited = req.as_reader().take((MAX_HTTP_BODY_BYTES + 1) as u64);
     limited
         .read_to_end(&mut buf)
-        .map_err(|e| (400, format!("Failed to read request body: {e}")))?;
+        .map_err(|e| (400, json_error(&format!("Failed to read request body: {e}"))))?;
     if buf.len() > MAX_HTTP_BODY_BYTES {
         return Err((
             413,
-            format!("Request body exceeds {MAX_HTTP_BODY_BYTES} byte limit."),
+            json_error(&format!(
+                "Request body exceeds {MAX_HTTP_BODY_BYTES} byte limit."
+            )),
         ));
     }
     Ok(buf)
@@ -670,7 +633,8 @@ fn read_bounded_body(req: &mut Request) -> Result<Vec<u8>, (u16, String)> {
 
 fn read_json_body<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T, (u16, String)> {
     let bytes = read_bounded_body(req)?;
-    serde_json::from_slice(&bytes).map_err(|e| (400, format!("Invalid JSON body: {e}")))
+    serde_json::from_slice(&bytes)
+        .map_err(|e| (400, json_error(&format!("Invalid JSON body: {e}"))))
 }
 
 fn read_optional_json_body<T: Default + for<'de> Deserialize<'de>>(
@@ -680,7 +644,8 @@ fn read_optional_json_body<T: Default + for<'de> Deserialize<'de>>(
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }
-    serde_json::from_slice(&bytes).map_err(|e| (400, format!("Invalid JSON body: {e}")))
+    serde_json::from_slice(&bytes)
+        .map_err(|e| (400, json_error(&format!("Invalid JSON body: {e}"))))
 }
 
 fn ok_json<T: serde::Serialize>(val: &T) -> (u16, String) {

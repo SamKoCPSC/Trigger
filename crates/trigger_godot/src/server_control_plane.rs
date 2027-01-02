@@ -49,6 +49,7 @@ struct ActiveServerAssignment {
     expected_accounts: Vec<String>,
     reserved_at_unix: u64,
     live_started_at_unix: Option<u64>,
+    entered_post_match: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -90,8 +91,11 @@ pub struct ServerControlPlane {
     active_assignment: Option<ActiveServerAssignment>,
     ledger: HashMap<String, AccountLedgerEntry>,
     peer_to_account: HashMap<i64, String>,
+    connected_account_ids: Vec<String>,
     pending_result: Option<PendingResultDelivery>,
     awaiting_postmatch_teardown: bool,
+    awaiting_cancel_teardown: bool,
+    awaiting_map_switch: bool,
     heartbeat_slot: Option<HttpSlot>,
     result_slot: Option<HttpSlot>,
     cancel_slot: Option<HttpSlot>,
@@ -166,8 +170,11 @@ impl ServerControlPlane {
             active_assignment: None,
             ledger: HashMap::new(),
             peer_to_account: HashMap::new(),
+            connected_account_ids: Vec::new(),
             pending_result: None,
             awaiting_postmatch_teardown: false,
+            awaiting_cancel_teardown: false,
+            awaiting_map_switch: false,
             heartbeat_slot,
             result_slot,
             cancel_slot,
@@ -183,6 +190,10 @@ impl ServerControlPlane {
 
     pub fn active_match_id(&self) -> Option<&str> {
         self.active_assignment.as_ref().map(|a| a.match_id.as_str())
+    }
+
+    fn rebuild_connected_account_cache(&mut self) {
+        self.connected_account_ids = self.peer_to_account.values().cloned().collect();
     }
 
     pub fn ticket_validation_context(
@@ -208,12 +219,26 @@ impl ServerControlPlane {
             server_id: &self.server_id,
             expected_match_id,
             expected_accounts,
+            connected_account_ids: &self.connected_account_ids,
             allow_lobby_tickets: public_lobby && self.active_assignment.is_none(),
             now_unix,
         })
     }
 
-    /// Registers an authenticated peer in the matchmade ledger, returning:
+    /// M1: Called by `GameWorld` immediately after `switch_map_and_mode` runs for an accepted
+    /// assignment so Phase 2 confirmation heartbeat carries the new map/mode and only confirms
+    /// if preparation succeeded.
+    pub fn on_assignment_prepared(&mut self, ok: bool) {
+        self.awaiting_map_switch = false;
+        if ok {
+            self.force_heartbeat_now = true;
+        } else {
+            godot_warn!("[ControlPlane] Assignment preparation failed — returning server to Idle.");
+            self.clear_active_match();
+        }
+    }
+
+    /// Registers an authenticated peer in the active-peer & matchmade ledger, returning:
     /// `(stale_peer_to_kick, restored_stats_if_rejoining, current_pending_reconnect_slots)`.
     pub fn on_authenticated_peer(
         &mut self,
@@ -227,7 +252,7 @@ impl ServerControlPlane {
             return (None, None, self.pending_reconnect_count());
         };
 
-        // Transition Reserved -> InMatch on the first authenticated ticketed connect (H2).
+        // Transition Reserved -> InMatch on the first authenticated ticketed connect.
         if self.active_assignment.is_some() && self.pool_status == ServerPoolStatus::Reserved {
             self.pool_status = if self.draining_requested {
                 ServerPoolStatus::Draining
@@ -237,9 +262,17 @@ impl ServerControlPlane {
             self.force_heartbeat_now = true;
         }
 
-        let mut stale_peer = None;
-        let mut restored = None;
+        // M7: Enforce duplicate-account deduplication uniformly for BOTH matchmade matches AND
+        // open ticketed public lobbies.
+        let mut stale_peer = self
+            .peer_to_account
+            .iter()
+            .find_map(|(&pid, id)| (pid != peer_id && id == &acc_id).then_some(pid));
+        if let Some(old_pid) = stale_peer {
+            self.peer_to_account.remove(&old_pid);
+        }
 
+        let mut restored = None;
         if let Some(entry) = self.ledger.get_mut(&acc_id) {
             if let Some(old_peer) = entry.active_peer_id
                 && old_peer != peer_id
@@ -271,6 +304,7 @@ impl ServerControlPlane {
         }
 
         self.peer_to_account.insert(peer_id, acc_id);
+        self.rebuild_connected_account_cache();
         (stale_peer, restored, self.pending_reconnect_count())
     }
 
@@ -284,6 +318,7 @@ impl ServerControlPlane {
         now_unix: u64,
     ) -> Option<usize> {
         let acc_id = self.peer_to_account.remove(&peer_id)?;
+        self.rebuild_connected_account_cache();
         let entry = self.ledger.get_mut(&acc_id)?;
         if entry.active_peer_id == Some(peer_id) {
             entry.active_peer_id = None;
@@ -331,9 +366,14 @@ impl ServerControlPlane {
         now_unix: u64,
     ) {
         self.sync_ledger_from_scoreboard(scoreboard);
-        let Some(assign) = &self.active_assignment else {
+        let Some(assign) = &mut self.active_assignment else {
             return;
         };
+        assign.entered_post_match = true;
+        let match_id = assign.match_id.clone();
+        let map_id = assign.map_id.clone();
+        let mode_id = assign.mode_id;
+        let started = assign.live_started_at_unix.unwrap_or(assign.reserved_at_unix);
 
         let (winner_account_id, winner_team_id) = match outcome {
             MatchOutcome::PlayerWin { peer_id } => {
@@ -345,7 +385,10 @@ impl ServerControlPlane {
 
         let mut participants = Vec::with_capacity(self.ledger.len());
         for entry in self.ledger.values() {
-            let abandoned = entry.abandoned || entry.active_peer_id.is_none();
+            // L2: Do not penalize a player briefly disconnected inside their 30s grace window
+            // if the match ended cleanly via ScoreLimit or TimeLimit.
+            let abandoned = entry.abandoned
+                || (reason == MatchEndReason::Forfeit && entry.active_peer_id.is_none());
             let won = if reason == MatchEndReason::Forfeit || abandoned {
                 false
             } else if let Some(ref w_acc) = winner_account_id {
@@ -368,13 +411,12 @@ impl ServerControlPlane {
             });
         }
 
-        let started = assign.live_started_at_unix.unwrap_or(assign.reserved_at_unix);
         let duration_sec = now_unix.saturating_sub(started) as u32;
         let payload = MatchResultPayload {
-            match_id: assign.match_id.clone(),
+            match_id: match_id.clone(),
             server_id: self.server_id.clone(),
-            map_id: assign.map_id.clone(),
-            mode_id: assign.mode_id,
+            map_id,
+            mode_id,
             winner_account_id,
             winner_team_id,
             duration_sec,
@@ -384,7 +426,7 @@ impl ServerControlPlane {
 
         if let Ok(payload_json) = serde_json::to_string(&payload) {
             self.pending_result = Some(PendingResultDelivery {
-                match_id: assign.match_id.clone(),
+                match_id,
                 payload_json,
                 first_attempt_unix: now_unix,
                 next_retry_unix: now_unix,
@@ -393,10 +435,14 @@ impl ServerControlPlane {
         }
     }
 
-    /// N6: Invoked on `MatchTransition::ReturnedToWarmup` so matchmade servers tear down & kick peers
-    /// before any new warmup is visible.
+    /// N6 + H3: Invoked on `MatchTransition::ReturnedToWarmup`. Only triggers post-match teardown
+    /// if the match actually reached `PostMatch` (never on a `Countdown -> Warmup` disconnect!).
     pub fn on_post_match_finished(&mut self) -> bool {
-        if self.active_assignment.is_none() {
+        if !self
+            .active_assignment
+            .as_ref()
+            .is_some_and(|a| a.entered_post_match)
+        {
             return false;
         }
         self.awaiting_postmatch_teardown = true;
@@ -427,77 +473,7 @@ impl ServerControlPlane {
         let hash_hex = format_content_hash_hex(weapon_content_hash);
 
         // 1. Drain completed HTTP responses.
-        if let Some(slot) = &self.heartbeat_slot {
-            for out in slot.drain() {
-                if out.tag == "register" {
-                    if out.transport_ok && (200..300).contains(&out.status_code) {
-                        if let Ok(reply) = serde_json::from_str::<ServerRegisterReply>(&out.body) {
-                            godot_print!(
-                                "[ControlPlane] Registered server '{}' -> {}:{}",
-                                reply.server_id,
-                                reply.public_host,
-                                reply.public_port
-                            );
-                            self.server_token = Some(reply.server_token);
-                            self.force_heartbeat_now = true;
-                        }
-                    } else {
-                        godot_warn!(
-                            "[ControlPlane] Register failed: {}",
-                            extract_error_message(&out)
-                        );
-                        self.next_register_ms = now_ms.saturating_add(REGISTER_RETRY_INTERVAL_MS);
-                    }
-                } else if out.tag == "heartbeat" {
-                    if out.transport_ok && (200..300).contains(&out.status_code) {
-                        if let Ok(reply) = serde_json::from_str::<ServerHeartbeatReply>(&out.body) {
-                            self.handle_heartbeat_reply(reply, now_unix, &mut actions);
-                        }
-                    } else if out.transport_ok && out.status_code == 401 {
-                        godot_warn!("[ControlPlane] Heartbeat 401 — re-registering server.");
-                        self.server_token = None;
-                        self.next_register_ms = now_ms;
-                    }
-                }
-            }
-        }
-
-        if let Some(slot) = &self.result_slot {
-            for out in slot.drain() {
-                if out.transport_ok && (200..300).contains(&out.status_code) {
-                    if let Some(ref pending) = self.pending_result {
-                        godot_print!(
-                            "[ControlPlane] Match result for '{}' acknowledged (HTTP {}).",
-                            pending.match_id,
-                            out.status_code
-                        );
-                    }
-                    self.pending_result = None;
-                    self.force_heartbeat_now = true;
-                } else if let Some(pending) = &mut self.pending_result {
-                    if out.transport_ok && (400..500).contains(&out.status_code) && out.status_code != 401 && out.status_code != 429 {
-                        godot_warn!(
-                            "[ControlPlane] Match result rejected permanently (HTTP {}): {}",
-                            out.status_code,
-                            extract_error_message(&out)
-                        );
-                        self.pending_result = None;
-                    } else {
-                        godot_warn!(
-                            "[ControlPlane] Match result upload failed ({}); retrying in {}s.",
-                            extract_error_message(&out),
-                            pending.backoff_sec
-                        );
-                        pending.next_retry_unix = now_unix.saturating_add(pending.backoff_sec);
-                        pending.backoff_sec = (pending.backoff_sec * 2).min(30);
-                    }
-                }
-            }
-        }
-
-        if let Some(slot) = &self.cancel_slot {
-            let _ = slot.drain();
-        }
+        self.drain_http_responses(now_ms, now_unix, &mut actions);
 
         // 2. Check reconnect grace expirations (N1).
         let mut expired_any = false;
@@ -516,10 +492,11 @@ impl ServerControlPlane {
             ));
         }
 
-        // 3. Check 60s match-start no-show deadline (N3).
+        // 3. Check 60s match-start no-show deadline (N3 + H2).
         if let Some(assign) = &self.active_assignment
             && assign.live_started_at_unix.is_none()
             && !self.awaiting_postmatch_teardown
+            && !self.awaiting_cancel_teardown
             && now_unix.saturating_sub(assign.reserved_at_unix) >= self.match_start_deadline_sec
         {
             let mid = assign.match_id.clone();
@@ -530,7 +507,7 @@ impl ServerControlPlane {
                 .map(|e| e.account_id.clone())
                 .collect();
             self.send_match_cancel(&mid, present_accounts);
-            self.clear_active_match();
+            self.awaiting_cancel_teardown = true;
             actions.push(ControlPlaneAction::CancelMatch {
                 reason: "Match cancelled — a matched player failed to connect in time.".to_string(),
             });
@@ -568,13 +545,17 @@ impl ServerControlPlane {
             }
         }
 
-        // 5. Complete post-match teardown ONLY once player_count == 0 AND result delivery finished (H1/N5/N6).
-        if self.awaiting_postmatch_teardown && player_count == 0 && self.pending_result.is_none() {
+        // 5. Complete post-match or cancel teardown ONLY once player_count == 0 AND in-flight
+        // result/cancel HTTP calls have completed (H2/N5/N6).
+        let cancel_busy = self.cancel_slot.as_ref().is_some_and(HttpSlot::is_busy);
+        if player_count == 0
+            && ((self.awaiting_postmatch_teardown && self.pending_result.is_none())
+                || (self.awaiting_cancel_teardown && !cancel_busy))
+        {
             self.clear_active_match();
-            if self.draining_requested {
-                actions.push(ControlPlaneAction::ShutdownAfterDrain);
-            }
-        } else if self.draining_requested
+        }
+
+        if self.draining_requested
             && self.active_assignment.is_none()
             && player_count == 0
             && self.pending_result.is_none()
@@ -583,80 +564,187 @@ impl ServerControlPlane {
         }
 
         // 6. Send registration or periodic heartbeat (~1s Idle, ~5s Busy, immediate on state change).
-        if let (Some(base_url), Some(slot)) = (&self.backend_url, &mut self.heartbeat_slot)
-            && !slot.is_busy()
-        {
-            if self.server_token.is_none() {
-                if now_ms >= self.next_register_ms {
-                    let payload = ServerRegisterPayload {
-                        server_id: self.server_id.clone(),
-                        server_name: cfg.server_name.clone(),
-                        region: cfg.region.clone(),
-                        public_host: cfg.public_host.clone(),
-                        public_port: cfg.effective_public_port(),
-                        map_id: active_map_id.to_string(),
-                        mode_id: active_mode_id,
-                        max_players: cfg.max_players,
-                        protocol_version: PROTOCOL_VERSION,
-                        weapon_content_hash_hex: hash_hex,
-                        require_ticket: cfg.require_ticket,
-                        public_lobby: cfg.public_lobby,
-                    };
-                    if let Ok(body) = serde_json::to_string(&payload) {
-                        let url = format!("{base_url}/api/v1/servers/register");
-                        let _ = slot.send(
-                            "register",
-                            HttpMethod::POST,
-                            &url,
-                            &[("X-Trigger-Server-Secret", &self.bootstrap_secret)],
-                            &body,
+        // M1/H2: Defer heartbeat while awaiting local map/mode switch or cancel HTTP completion.
+        if !self.awaiting_map_switch && !self.awaiting_cancel_teardown {
+            self.maybe_send_heartbeat(
+                now_ms,
+                cfg,
+                active_map_id,
+                active_mode_id,
+                player_count,
+                hash_hex,
+            );
+        }
+
+        actions
+    }
+
+    fn drain_http_responses(
+        &mut self,
+        now_ms: u64,
+        now_unix: u64,
+        actions: &mut Vec<ControlPlaneAction>,
+    ) {
+        if let Some(slot) = &self.heartbeat_slot {
+            for out in slot.drain() {
+                if out.tag == "register" {
+                    if out.is_ok() {
+                        if let Ok(reply) = serde_json::from_str::<ServerRegisterReply>(&out.body) {
+                            godot_print!(
+                                "[ControlPlane] Registered server '{}' -> {}:{}",
+                                reply.server_id,
+                                reply.public_host,
+                                reply.public_port
+                            );
+                            self.server_token = Some(reply.server_token);
+                            self.force_heartbeat_now = true;
+                        }
+                    } else {
+                        godot_warn!(
+                            "[ControlPlane] Register failed: {}",
+                            extract_error_message(&out)
                         );
                         self.next_register_ms = now_ms.saturating_add(REGISTER_RETRY_INTERVAL_MS);
                     }
-                }
-            } else if self.force_heartbeat_now || now_ms >= self.next_heartbeat_ms {
-                let token = self.server_token.as_deref().unwrap_or("");
-                let payload = ServerHeartbeatPayload {
-                    server_id: self.server_id.clone(),
-                    status: self.pool_status.as_str().to_string(),
-                    map_id: active_map_id.to_string(),
-                    mode_id: active_mode_id,
-                    player_count: player_count.min(u8::MAX as usize) as u8,
-                    max_players: cfg.max_players,
-                    protocol_version: PROTOCOL_VERSION,
-                    weapon_content_hash_hex: hash_hex,
-                    active_match_id: self.active_assignment.as_ref().map(|a| a.match_id.clone()),
-                    require_ticket: cfg.require_ticket,
-                    public_lobby: cfg.public_lobby,
-                    server_name: cfg.server_name.clone(),
-                    region: cfg.region.clone(),
-                    public_host: cfg.public_host.clone(),
-                    public_port: cfg.effective_public_port(),
-                };
-                if let Ok(body) = serde_json::to_string(&payload) {
-                    let url = format!("{base_url}/api/v1/servers/heartbeat");
-                    let _ = slot.send(
-                        "heartbeat",
-                        HttpMethod::POST,
-                        &url,
-                        &[
-                            ("X-Trigger-Server-Id", &self.server_id),
-                            ("X-Trigger-Server-Token", token),
-                        ],
-                        &body,
-                    );
-                    let interval = if self.pool_status == ServerPoolStatus::Idle {
-                        IDLE_HEARTBEAT_INTERVAL_MS
-                    } else {
-                        BUSY_HEARTBEAT_INTERVAL_MS
-                    };
-                    self.next_heartbeat_ms = now_ms.saturating_add(interval);
-                    self.force_heartbeat_now = false;
+                } else if out.tag == "heartbeat" {
+                    if out.is_ok() {
+                        if let Ok(reply) = serde_json::from_str::<ServerHeartbeatReply>(&out.body) {
+                            self.handle_heartbeat_reply(reply, now_unix, actions);
+                        }
+                    } else if out.is_unauthorized() {
+                        godot_warn!("[ControlPlane] Heartbeat 401 — re-registering server.");
+                        self.server_token = None;
+                        self.next_register_ms = now_ms;
+                    }
                 }
             }
         }
 
-        actions
+        if let Some(slot) = &self.result_slot {
+            for out in slot.drain() {
+                if out.is_ok() {
+                    if let Some(ref pending) = self.pending_result {
+                        godot_print!(
+                            "[ControlPlane] Match result for '{}' acknowledged (HTTP {}).",
+                            pending.match_id,
+                            out.status_code
+                        );
+                    }
+                    self.pending_result = None;
+                    self.force_heartbeat_now = true;
+                } else if let Some(pending) = &mut self.pending_result {
+                    if out.transport_ok
+                        && (400..500).contains(&out.status_code)
+                        && out.status_code != 401
+                        && out.status_code != 429
+                    {
+                        godot_warn!(
+                            "[ControlPlane] Match result rejected permanently (HTTP {}): {}",
+                            out.status_code,
+                            extract_error_message(&out)
+                        );
+                        self.pending_result = None;
+                    } else {
+                        godot_warn!(
+                            "[ControlPlane] Match result upload failed ({}); retrying in {}s.",
+                            extract_error_message(&out),
+                            pending.backoff_sec
+                        );
+                        pending.next_retry_unix = now_unix.saturating_add(pending.backoff_sec);
+                        pending.backoff_sec = (pending.backoff_sec * 2).min(30);
+                    }
+                }
+            }
+        }
+
+        if let Some(slot) = &self.cancel_slot {
+            let _ = slot.drain();
+        }
+    }
+
+    fn maybe_send_heartbeat(
+        &mut self,
+        now_ms: u64,
+        cfg: &ServerConfig,
+        active_map_id: &str,
+        active_mode_id: u8,
+        player_count: usize,
+        hash_hex: String,
+    ) {
+        let (Some(base_url), Some(slot)) = (&self.backend_url, &mut self.heartbeat_slot) else {
+            return;
+        };
+        if slot.is_busy() {
+            return;
+        }
+        if self.server_token.is_none() {
+            if now_ms >= self.next_register_ms {
+                let payload = ServerRegisterPayload {
+                    server_id: self.server_id.clone(),
+                    server_name: cfg.server_name.clone(),
+                    region: cfg.region.clone(),
+                    public_host: cfg.public_host.clone(),
+                    public_port: cfg.effective_public_port(),
+                    map_id: active_map_id.to_string(),
+                    mode_id: active_mode_id,
+                    max_players: cfg.max_players,
+                    protocol_version: PROTOCOL_VERSION,
+                    weapon_content_hash_hex: hash_hex,
+                    require_ticket: cfg.require_ticket,
+                    public_lobby: cfg.public_lobby,
+                };
+                if let Ok(body) = serde_json::to_string(&payload) {
+                    let url = format!("{base_url}/api/v1/servers/register");
+                    let _ = slot.send(
+                        "register",
+                        HttpMethod::POST,
+                        &url,
+                        &[("X-Trigger-Server-Secret", &self.bootstrap_secret)],
+                        &body,
+                    );
+                    self.next_register_ms = now_ms.saturating_add(REGISTER_RETRY_INTERVAL_MS);
+                }
+            }
+        } else if self.force_heartbeat_now || now_ms >= self.next_heartbeat_ms {
+            let token = self.server_token.as_deref().unwrap_or("");
+            let payload = ServerHeartbeatPayload {
+                server_id: self.server_id.clone(),
+                status: self.pool_status.as_str().to_string(),
+                map_id: active_map_id.to_string(),
+                mode_id: active_mode_id,
+                player_count: player_count.min(u8::MAX as usize) as u8,
+                max_players: cfg.max_players,
+                protocol_version: PROTOCOL_VERSION,
+                weapon_content_hash_hex: hash_hex,
+                active_match_id: self.active_assignment.as_ref().map(|a| a.match_id.clone()),
+                require_ticket: cfg.require_ticket,
+                public_lobby: cfg.public_lobby,
+                server_name: cfg.server_name.clone(),
+                region: cfg.region.clone(),
+                public_host: cfg.public_host.clone(),
+                public_port: cfg.effective_public_port(),
+            };
+            if let Ok(body) = serde_json::to_string(&payload) {
+                let url = format!("{base_url}/api/v1/servers/heartbeat");
+                let _ = slot.send(
+                    "heartbeat",
+                    HttpMethod::POST,
+                    &url,
+                    &[
+                        ("X-Trigger-Server-Id", &self.server_id),
+                        ("X-Trigger-Server-Token", token),
+                    ],
+                    &body,
+                );
+                let interval = if self.pool_status == ServerPoolStatus::Idle {
+                    IDLE_HEARTBEAT_INTERVAL_MS
+                } else {
+                    BUSY_HEARTBEAT_INTERVAL_MS
+                };
+                self.next_heartbeat_ms = now_ms.saturating_add(interval);
+                self.force_heartbeat_now = false;
+            }
+        }
     }
 
     fn handle_heartbeat_reply(
@@ -672,7 +760,8 @@ impl ServerControlPlane {
                 .is_some_and(|a| a.match_id == cancel_id)
         {
             godot_print!("[ControlPlane] Backend cancelled reservation '{cancel_id}'.");
-            self.clear_active_match();
+            // H2: Kick connected peers and wait for player_count == 0 before advertising Idle.
+            self.awaiting_cancel_teardown = true;
             actions.push(ControlPlaneAction::CancelMatch {
                 reason: "Match reservation expired — returning to lobby.".to_string(),
             });
@@ -709,7 +798,10 @@ impl ServerControlPlane {
         );
         self.ledger.clear();
         self.peer_to_account.clear();
+        self.connected_account_ids.clear();
         self.awaiting_postmatch_teardown = false;
+        self.awaiting_cancel_teardown = false;
+        self.awaiting_map_switch = true;
         self.active_assignment = Some(ActiveServerAssignment {
             match_id: assign.match_id.clone(),
             map_id: assign.map_id.clone(),
@@ -717,10 +809,9 @@ impl ServerControlPlane {
             expected_accounts: assign.expected_accounts,
             reserved_at_unix: now_unix,
             live_started_at_unix: None,
+            entered_post_match: false,
         });
         self.pool_status = ServerPoolStatus::Reserved;
-        // Immediately trigger Phase 2 confirmation heartbeat!
-        self.force_heartbeat_now = true;
         actions.push(ControlPlaneAction::ApplyAssignment {
             match_id: assign.match_id,
             map_id: assign.map_id,
@@ -754,7 +845,10 @@ impl ServerControlPlane {
         self.active_assignment = None;
         self.ledger.clear();
         self.peer_to_account.clear();
+        self.connected_account_ids.clear();
         self.awaiting_postmatch_teardown = false;
+        self.awaiting_cancel_teardown = false;
+        self.awaiting_map_switch = false;
         self.pool_status = if self.draining_requested {
             ServerPoolStatus::Draining
         } else {

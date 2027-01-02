@@ -40,11 +40,6 @@ struct PendingQueueRequest {
     weapon_hash_hex: String,
 }
 
-#[derive(Debug, Clone)]
-struct PendingLobbyJoin {
-    server_id: String,
-}
-
 /// Client-side control-plane state machine coordinating `user://auth.cfg` persistence,
 /// Argon2/JWT/Guest auth, persistent profile stats, two-phase matchmaking polling,
 /// active-match "Rejoin Match" offers, and the public Server Browser.
@@ -55,14 +50,14 @@ pub struct ClientControlPlane {
     profile: Option<ProfileStatsResponse>,
     servers: Vec<ServerBrowserEntry>,
     queue_state: String,
-    queue_count: usize,
-    queue_wait_sec: u64,
     queue_status_text: String,
     auth_feedback: String,
     server_browser_status: String,
     rejoin_offer: Option<RejoinOffer>,
     pending_queue: Option<PendingQueueRequest>,
-    pending_lobby_join: Option<PendingLobbyJoin>,
+    in_flight_queue: Option<PendingQueueRequest>,
+    pending_lobby_join: Option<String>,
+    in_flight_lobby_join: Option<String>,
     next_mm_poll_ms: u64,
     auth_slot: HttpSlot,
     profile_slot: HttpSlot,
@@ -91,14 +86,14 @@ impl ClientControlPlane {
             profile: None,
             servers: Vec::new(),
             queue_state: "idle".to_string(),
-            queue_count: 0,
-            queue_wait_sec: 0,
             queue_status_text: String::new(),
             auth_feedback: String::new(),
             server_browser_status: "Press REFRESH to query live servers.".to_string(),
             rejoin_offer: None,
             pending_queue: None,
+            in_flight_queue: None,
             pending_lobby_join: None,
+            in_flight_lobby_join: None,
             next_mm_poll_ms: 0,
             auth_slot,
             profile_slot,
@@ -157,13 +152,7 @@ impl ClientControlPlane {
         matches!(self.queue_state.as_str(), "queued" | "preparing")
     }
 
-    pub fn register(
-        &mut self,
-        username: &str,
-        password: &str,
-        display_name: &str,
-        allow_insecure_http: bool,
-    ) -> Result<(), String> {
+    fn check_secure_transport(&mut self, allow_insecure_http: bool) -> Result<(), String> {
         if is_insecure_non_loopback_http(&self.backend_url) && !allow_insecure_http {
             let msg = format!(
                 "Warning: '{}' uses unencrypted http://. Switch to https:// or check 'Allow insecure HTTP' to confirm.",
@@ -172,6 +161,17 @@ impl ClientControlPlane {
             self.auth_feedback = msg.clone();
             return Err(msg);
         }
+        Ok(())
+    }
+
+    pub fn register(
+        &mut self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+        allow_insecure_http: bool,
+    ) -> Result<(), String> {
+        self.check_secure_transport(allow_insecure_http)?;
         let body = json!({
             "username": username.trim(),
             "password": password,
@@ -193,14 +193,7 @@ impl ClientControlPlane {
         password: &str,
         allow_insecure_http: bool,
     ) -> Result<(), String> {
-        if is_insecure_non_loopback_http(&self.backend_url) && !allow_insecure_http {
-            let msg = format!(
-                "Warning: '{}' uses unencrypted http://. Switch to https:// or check 'Allow insecure HTTP' to confirm.",
-                self.backend_url
-            );
-            self.auth_feedback = msg.clone();
-            return Err(msg);
-        }
+        self.check_secure_transport(allow_insecure_http)?;
         let body = json!({
             "username": username.trim(),
             "password": password,
@@ -230,6 +223,7 @@ impl ClientControlPlane {
     }
 
     pub fn sign_out(&mut self, all_sessions: bool) {
+        self.auth_slot.cancel();
         if let Some(sess) = self.session.take()
             && !sess.is_guest
         {
@@ -254,7 +248,9 @@ impl ClientControlPlane {
         self.queue_state = "idle".to_string();
         self.queue_status_text.clear();
         self.pending_queue = None;
+        self.in_flight_queue = None;
         self.pending_lobby_join = None;
+        self.in_flight_lobby_join = None;
         self.auth_feedback = if all_sessions {
             "Signed out on all devices.".to_string()
         } else {
@@ -288,24 +284,26 @@ impl ClientControlPlane {
         fallback_name: &str,
     ) {
         self.rejoin_offer = None;
+        let req = PendingQueueRequest {
+            mode_id,
+            region: region.to_string(),
+            weapon_hash_hex: weapon_hash_hex.to_string(),
+        };
         if self.session.is_none() {
-            self.pending_queue = Some(PendingQueueRequest {
-                mode_id,
-                region: region.to_string(),
-                weapon_hash_hex: weapon_hash_hex.to_string(),
-            });
+            self.pending_queue = Some(req);
+            self.in_flight_queue = None;
             self.queue_status_text = "Creating guest session before queueing...".to_string();
             let _ = self.play_as_guest(fallback_name);
             return;
         }
-        self.send_queue_join(mode_id, region, weapon_hash_hex);
+        self.in_flight_queue = Some(req.clone());
+        self.send_queue_join(req.mode_id, &req.region, &req.weapon_hash_hex);
     }
 
     pub fn cancel_matchmaking(&mut self) {
         self.pending_queue = None;
+        self.in_flight_queue = None;
         self.queue_state = "idle".to_string();
-        self.queue_count = 0;
-        self.queue_wait_sec = 0;
         self.queue_status_text = "Matchmaking cancelled.".to_string();
         if let Some(sess) = &self.session {
             self.mm_slot.cancel();
@@ -369,13 +367,13 @@ impl ClientControlPlane {
             });
         }
         if self.session.is_none() {
-            self.pending_lobby_join = Some(PendingLobbyJoin {
-                server_id: entry.server_id,
-            });
+            self.pending_lobby_join = Some(entry.server_id);
+            self.in_flight_lobby_join = None;
             self.server_browser_status = "Signing in as Guest to request lobby ticket...".to_string();
             let _ = self.play_as_guest(fallback_name);
             return None;
         }
+        self.in_flight_lobby_join = Some(entry.server_id.clone());
         self.send_lobby_join(&entry.server_id);
         None
     }
@@ -412,7 +410,7 @@ impl ClientControlPlane {
             if out.tag == "logout" {
                 continue;
             }
-            if out.transport_ok && (200..300).contains(&out.status_code) {
+            if out.is_ok() {
                 match serde_json::from_str::<StoredAuthSession>(&out.body) {
                     Ok(sess) => {
                         if !sess.is_guest {
@@ -428,8 +426,8 @@ impl ClientControlPlane {
 
                         if let Some(pq) = self.pending_queue.take() {
                             self.send_queue_join(pq.mode_id, &pq.region, &pq.weapon_hash_hex);
-                        } else if let Some(pj) = self.pending_lobby_join.take() {
-                            self.send_lobby_join(&pj.server_id);
+                        } else if let Some(server_id) = self.pending_lobby_join.take() {
+                            self.send_lobby_join(&server_id);
                         } else {
                             self.poll_matchmaking_once();
                         }
@@ -441,10 +439,17 @@ impl ClientControlPlane {
             } else {
                 let err_msg = extract_error_message(&out);
                 if out.tag == "refresh" || out.tag == "guest_refresh" {
-                    StoredAuthSession::clear_from_disk(&self.auth_cfg_path);
-                    self.session = None;
-                    self.profile = None;
-                    self.auth_feedback = "Session expired — please sign in again.".to_string();
+                    self.pending_queue = None;
+                    self.pending_lobby_join = None;
+                    if out.transport_ok && matches!(out.status_code, 400 | 401 | 403) {
+                        StoredAuthSession::clear_from_disk(&self.auth_cfg_path);
+                        self.session = None;
+                        self.profile = None;
+                        self.auth_feedback = "Session expired — please sign in again.".to_string();
+                    } else {
+                        self.auth_feedback =
+                            "Backend temporarily unavailable — session kept.".to_string();
+                    }
                 } else {
                     self.auth_feedback = err_msg.clone();
                     self.pending_queue = None;
@@ -457,11 +462,11 @@ impl ClientControlPlane {
         // 2. Profile responses
         for out in self.profile_slot.drain() {
             dirty = true;
-            if out.transport_ok && (200..300).contains(&out.status_code) {
+            if out.is_ok() {
                 if let Ok(prof) = serde_json::from_str::<ProfileStatsResponse>(&out.body) {
                     self.profile = Some(prof);
                 }
-            } else if out.transport_ok && out.status_code == 401 {
+            } else if out.is_unauthorized() {
                 self.try_auto_refresh_session();
             }
         }
@@ -472,13 +477,24 @@ impl ClientControlPlane {
             if out.tag == "mm_leave" {
                 continue;
             }
-            if out.transport_ok && (200..300).contains(&out.status_code) {
+            if out.is_ok() {
+                if out.tag == "mm_join" {
+                    self.in_flight_queue = None;
+                }
                 if let Ok(resp) = serde_json::from_str::<MatchmakingStatusResponse>(&out.body) {
                     self.apply_matchmaking_response(resp, now_ms, &mut actions);
                 }
-            } else if out.transport_ok && out.status_code == 401 {
+            } else if out.is_unauthorized() {
+                if out.tag == "mm_join"
+                    && let Some(req) = self.in_flight_queue.take()
+                {
+                    self.pending_queue = Some(req);
+                }
                 self.try_auto_refresh_session();
             } else {
+                if out.tag == "mm_join" {
+                    self.in_flight_queue = None;
+                }
                 let err = extract_error_message(&out);
                 self.queue_status_text = format!("Matchmaking error: {err}");
                 self.queue_state = "idle".to_string();
@@ -490,7 +506,7 @@ impl ClientControlPlane {
         for out in self.servers_slot.drain() {
             dirty = true;
             if out.tag == "servers_list" {
-                if out.transport_ok && (200..300).contains(&out.status_code) {
+                if out.is_ok() {
                     match serde_json::from_str::<ServerListResponse>(&out.body) {
                         Ok(list) => {
                             let count = list.servers.len();
@@ -509,7 +525,8 @@ impl ClientControlPlane {
                     self.server_browser_status = extract_error_message(&out);
                 }
             } else if out.tag == "server_join" {
-                if out.transport_ok && (200..300).contains(&out.status_code) {
+                if out.is_ok() {
+                    self.in_flight_lobby_join = None;
                     if let Ok(tkt) = serde_json::from_str::<LobbyJoinTicketDto>(&out.body) {
                         actions.push(ClientControlAction::ConnectWithTicket {
                             host: tkt.public_host.clone(),
@@ -518,9 +535,13 @@ impl ClientControlPlane {
                             target_label: format!("{}:{}", tkt.public_host, tkt.public_port),
                         });
                     }
-                } else if out.transport_ok && out.status_code == 401 {
+                } else if out.is_unauthorized() {
+                    if let Some(server_id) = self.in_flight_lobby_join.take() {
+                        self.pending_lobby_join = Some(server_id);
+                    }
                     self.try_auto_refresh_session();
                 } else {
+                    self.in_flight_lobby_join = None;
                     let err = extract_error_message(&out);
                     self.server_browser_status = err.clone();
                     actions.push(ClientControlAction::StatusNotice(err));
@@ -547,8 +568,6 @@ impl ClientControlPlane {
         actions: &mut Vec<ClientControlAction>,
     ) {
         self.queue_state = resp.state.clone();
-        self.queue_count = resp.queued_count;
-        self.queue_wait_sec = resp.wait_sec;
         match resp.state.as_str() {
             "queued" => {
                 self.rejoin_offer = None;

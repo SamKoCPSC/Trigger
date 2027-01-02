@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -58,6 +59,8 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS registered_servers (
                 server_id TEXT PRIMARY KEY,
                 token_hash TEXT NOT NULL,
+                public_host TEXT NOT NULL DEFAULT '',
+                public_port INTEGER NOT NULL DEFAULT 7777,
                 registered_at INTEGER NOT NULL,
                 last_seen_at INTEGER NOT NULL
             );
@@ -106,6 +109,16 @@ impl SqliteStore {
         )
         .map_err(|e| StoreError::Internal(format!("sqlite init failed: {e}")))?;
 
+        // Best-effort additive column migration if opening an existing pre-migration dev DB.
+        let _ = conn.execute(
+            "ALTER TABLE registered_servers ADD COLUMN public_host TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE registered_servers ADD COLUMN public_port INTEGER NOT NULL DEFAULT 7777",
+            [],
+        );
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -117,6 +130,20 @@ impl SqliteStore {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| StoreError::Internal(format!("wal checkpoint failed: {e}")))
     }
+}
+
+fn internal_err(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Internal(e.to_string())
+}
+
+fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+    Ok(AccountRecord {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        display_name: row.get(2)?,
+        password_hash: row.get(3)?,
+        created_at: row.get::<_, i64>(4)? as u64,
+    })
 }
 
 impl AccountStore for SqliteStore {
@@ -147,7 +174,7 @@ impl AccountStore for SqliteStore {
             {
                 Err(StoreError::DuplicateUsername)
             }
-            Err(e) => Err(StoreError::Internal(e.to_string())),
+            Err(e) => Err(internal_err(e)),
         }
     }
 
@@ -157,18 +184,10 @@ impl AccountStore for SqliteStore {
             "SELECT id, username, display_name, password_hash, created_at
              FROM accounts WHERE username = ?1",
             params![username_lower],
-            |row| {
-                Ok(AccountRecord {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    display_name: row.get(2)?,
-                    password_hash: row.get(3)?,
-                    created_at: row.get::<_, i64>(4)? as u64,
-                })
-            },
+            row_to_account,
         )
         .optional()
-        .map_err(|e| StoreError::Internal(e.to_string()))
+        .map_err(internal_err)
     }
 
     fn find_by_id(&self, account_id: &str) -> Result<Option<AccountRecord>, StoreError> {
@@ -177,18 +196,10 @@ impl AccountStore for SqliteStore {
             "SELECT id, username, display_name, password_hash, created_at
              FROM accounts WHERE id = ?1",
             params![account_id],
-            |row| {
-                Ok(AccountRecord {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    display_name: row.get(2)?,
-                    password_hash: row.get(3)?,
-                    created_at: row.get::<_, i64>(4)? as u64,
-                })
-            },
+            row_to_account,
         )
         .optional()
-        .map_err(|e| StoreError::Internal(e.to_string()))
+        .map_err(internal_err)
     }
 
     fn store_refresh_token(&self, token: RefreshTokenRecord) -> Result<(), StoreError> {
@@ -205,7 +216,7 @@ impl AccountStore for SqliteStore {
                 i64::from(token.revoked)
             ],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -215,9 +226,7 @@ impl AccountStore for SqliteStore {
         now_unix: u64,
     ) -> Result<RefreshConsumeOutcome, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let tx = conn.transaction().map_err(internal_err)?;
 
         let found: Option<RefreshTokenRecord> = tx
             .query_row(
@@ -236,7 +245,7 @@ impl AccountStore for SqliteStore {
                 },
             )
             .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
 
         let Some(rec) = found else {
             return Ok(RefreshConsumeOutcome::InvalidOrExpired);
@@ -248,9 +257,8 @@ impl AccountStore for SqliteStore {
                 "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?1",
                 params![rec.family_id],
             )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-            tx.commit()
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
+            tx.commit().map_err(internal_err)?;
             return Ok(RefreshConsumeOutcome::Reused {
                 family_id: rec.family_id,
             });
@@ -264,20 +272,19 @@ impl AccountStore for SqliteStore {
             "UPDATE refresh_tokens SET rotated_at = ?1 WHERE token_hash = ?2",
             params![now_unix as i64, token_hash],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
+        tx.commit().map_err(internal_err)?;
 
         Ok(RefreshConsumeOutcome::Valid(rec))
     }
 
-    fn revoke_refresh_token(&self, token_hash: &str) -> Result<(), StoreError> {
+    fn revoke_refresh_token(&self, token_hash: &str, account_id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?1",
-            params![token_hash],
+            "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?1 AND account_id = ?2",
+            params![token_hash, account_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -287,7 +294,7 @@ impl AccountStore for SqliteStore {
             "UPDATE refresh_tokens SET revoked = 1 WHERE family_id = ?1",
             params![family_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -297,7 +304,7 @@ impl AccountStore for SqliteStore {
             "UPDATE refresh_tokens SET revoked = 1 WHERE account_id = ?1",
             params![account_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 }
@@ -306,20 +313,24 @@ impl StatsStore for SqliteStore {
     fn upsert_registered_server(&self, rec: &RegisteredServerRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO registered_servers (server_id, token_hash, registered_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO registered_servers (server_id, token_hash, public_host, public_port, registered_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(server_id) DO UPDATE SET
                  token_hash = excluded.token_hash,
+                 public_host = excluded.public_host,
+                 public_port = excluded.public_port,
                  registered_at = excluded.registered_at,
                  last_seen_at = excluded.last_seen_at",
             params![
                 rec.server_id,
                 rec.token_hash,
+                rec.public_host,
+                i64::from(rec.public_port),
                 rec.registered_at as i64,
                 rec.last_seen_at as i64
             ],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -329,20 +340,22 @@ impl StatsStore for SqliteStore {
     ) -> Result<Option<RegisteredServerRecord>, StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT server_id, token_hash, registered_at, last_seen_at
+            "SELECT server_id, token_hash, public_host, public_port, registered_at, last_seen_at
              FROM registered_servers WHERE server_id = ?1",
             params![server_id],
             |row| {
                 Ok(RegisteredServerRecord {
                     server_id: row.get(0)?,
                     token_hash: row.get(1)?,
-                    registered_at: row.get::<_, i64>(2)? as u64,
-                    last_seen_at: row.get::<_, i64>(3)? as u64,
+                    public_host: row.get(2)?,
+                    public_port: row.get::<_, i64>(3)?.clamp(0, 65535) as u16,
+                    registered_at: row.get::<_, i64>(4)? as u64,
+                    last_seen_at: row.get::<_, i64>(5)? as u64,
                 })
             },
         )
         .optional()
-        .map_err(|e| StoreError::Internal(e.to_string()))
+        .map_err(internal_err)
     }
 
     fn touch_registered_server(&self, server_id: &str, now_unix: u64) -> Result<(), StoreError> {
@@ -351,7 +364,7 @@ impl StatsStore for SqliteStore {
             "UPDATE registered_servers SET last_seen_at = ?1 WHERE server_id = ?2",
             params![now_unix as i64, server_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -361,14 +374,14 @@ impl StatsStore for SqliteStore {
             "DELETE FROM registered_servers WHERE server_id = ?1",
             params![server_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
     fn create_match_assignment(&self, assignment: &PersistedAssignment) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let expected_json = serde_json::to_string(&assignment.expected_accounts)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let expected_json =
+            serde_json::to_string(&assignment.expected_accounts).map_err(internal_err)?;
         conn.execute(
             "INSERT INTO match_assignments
              (match_id, server_id, map_id, mode_id, expected_accounts_json, state, created_at, updated_at)
@@ -384,7 +397,7 @@ impl StatsStore for SqliteStore {
                 assignment.updated_at as i64
             ],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -399,7 +412,24 @@ impl StatsStore for SqliteStore {
             "UPDATE match_assignments SET state = ?1, updated_at = ?2 WHERE match_id = ?3",
             params![state.as_str(), now_unix as i64, match_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
+        Ok(())
+    }
+
+    fn transition_assignment_for_server(
+        &self,
+        match_id: &str,
+        server_id: &str,
+        state: AssignmentState,
+        now_unix: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE match_assignments SET state = ?1, updated_at = ?2
+             WHERE match_id = ?3 AND server_id = ?4 AND state IN ('pending', 'reserved')",
+            params![state.as_str(), now_unix as i64, match_id, server_id],
+        )
+        .map_err(internal_err)?;
         Ok(())
     }
 
@@ -434,7 +464,7 @@ impl StatsStore for SqliteStore {
                 },
             )
             .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
 
         let Some(RawAssignmentRow {
             match_id,
@@ -473,21 +503,19 @@ impl StatsStore for SqliteStore {
         now_unix: u64,
     ) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let tx = conn.transaction().map_err(internal_err)?;
         let mut match_ids = Vec::new();
         {
             let mut stmt = tx
                 .prepare(
                     "SELECT match_id FROM match_assignments WHERE server_id = ?1 AND state = 'in_match'",
                 )
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+                .map_err(internal_err)?;
             let rows = stmt
                 .query_map(params![server_id], |r| r.get::<_, String>(0))
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+                .map_err(internal_err)?;
             for r in rows {
-                match_ids.push(r.map_err(|e| StoreError::Internal(e.to_string()))?);
+                match_ids.push(r.map_err(internal_err)?);
             }
         }
         if !match_ids.is_empty() {
@@ -496,10 +524,16 @@ impl StatsStore for SqliteStore {
                  WHERE server_id = ?2 AND state = 'in_match'",
                 params![now_unix as i64, server_id],
             )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
         }
-        tx.commit()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        // L1: Any lingering 'reserved' assignment when server heartbeats Idle is cancelled cleanly.
+        tx.execute(
+            "UPDATE match_assignments SET state = 'cancelled', updated_at = ?1
+             WHERE server_id = ?2 AND state = 'reserved'",
+            params![now_unix as i64, server_id],
+        )
+        .map_err(internal_err)?;
+        tx.commit().map_err(internal_err)?;
         Ok(match_ids)
     }
 
@@ -509,9 +543,7 @@ impl StatsStore for SqliteStore {
         now_unix: u64,
     ) -> Result<RecordResultOutcome, StoreError> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let tx = conn.transaction().map_err(internal_err)?;
 
         let assignment_row: Option<(String, String, String)> = tx
             .query_row(
@@ -521,7 +553,7 @@ impl StatsStore for SqliteStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
 
         let Some((assigned_server_id, expected_json, state_str)) = assignment_row else {
             return Err(StoreError::NotFound(format!(
@@ -557,12 +589,19 @@ impl StatsStore for SqliteStore {
             }
         }
 
-        let expected_accounts: Vec<String> = serde_json::from_str(&expected_json)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let expected_accounts: Vec<String> =
+            serde_json::from_str(&expected_json).map_err(internal_err)?;
+        let mut seen_participants = HashSet::with_capacity(report.participants.len());
         for p in &report.participants {
             if !expected_accounts.iter().any(|id| id == &p.account_id) {
                 return Err(StoreError::InvalidInput(format!(
                     "participant account_id '{}' was not assigned to match '{}'",
+                    p.account_id, report.match_id
+                )));
+            }
+            if !seen_participants.insert(p.account_id.as_str()) {
+                return Err(StoreError::InvalidInput(format!(
+                    "duplicate participant account_id '{}' in match '{}'",
                     p.account_id, report.match_id
                 )));
             }
@@ -594,7 +633,7 @@ impl StatsStore for SqliteStore {
                 now_unix as i64
             ],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
 
         for p in &report.participants {
             let effective_won = if is_forfeit { false } else { p.won };
@@ -615,17 +654,16 @@ impl StatsStore for SqliteStore {
                     i64::from(p.abandoned),
                 ],
             )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
         }
 
         tx.execute(
             "UPDATE match_assignments SET state = 'finalized', updated_at = ?1 WHERE match_id = ?2",
             params![now_unix as i64, report.match_id],
         )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        .map_err(internal_err)?;
 
-        tx.commit()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit().map_err(internal_err)?;
         Ok(RecordResultOutcome::Recorded)
     }
 
@@ -642,7 +680,7 @@ impl StatsStore for SqliteStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
 
         let Some((id, username, display_name)) = account else {
             return Ok(None);
@@ -684,7 +722,7 @@ impl StatsStore for SqliteStore {
                     ))
                 },
             )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
 
         let mut recent_matches = Vec::new();
         let mut stmt = conn
@@ -697,7 +735,7 @@ impl StatsStore for SqliteStore {
                  ORDER BY m.finished_at DESC
                  LIMIT ?2",
             )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
         let rows = stmt
             .query_map(params![account_id, recent_limit as i64], |r| {
                 let reason_str: String = r.get(8)?;
@@ -715,9 +753,9 @@ impl StatsStore for SqliteStore {
                     finished_at_unix: r.get::<_, i64>(9)? as u64,
                 })
             })
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            .map_err(internal_err)?;
         for row in rows {
-            recent_matches.push(row.map_err(|e| StoreError::Internal(e.to_string()))?);
+            recent_matches.push(row.map_err(internal_err)?);
         }
 
         Ok(Some(PlayerProfileStats {
@@ -737,7 +775,8 @@ impl StatsStore for SqliteStore {
 
     fn ping(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS _readyz_probe (x INTEGER);")
-            .map_err(|e| StoreError::Internal(e.to_string()))
+        // M4: Probe write-lockability of the main SQLite database file (not TEMP RAM DB).
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+            .map_err(internal_err)
     }
 }

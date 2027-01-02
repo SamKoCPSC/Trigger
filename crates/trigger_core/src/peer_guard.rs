@@ -43,6 +43,7 @@ pub struct TicketValidationContext<'a> {
     pub server_id: &'a str,
     pub expected_match_id: Option<&'a str>,
     pub expected_accounts: Option<&'a [String]>,
+    pub connected_account_ids: &'a [String],
     pub allow_lobby_tickets: bool,
     pub now_unix: u64,
 }
@@ -197,75 +198,87 @@ impl PeerGuard {
                 ),
             };
         }
-        if active_players >= max_players {
+        let (display_name, account_id, team_hint, is_guest, is_duplicate_reconnect) =
+            if let Some(ctx) = ticket_ctx {
+                if join_ticket.is_empty() {
+                    return HandshakeResult::Rejected {
+                        reason: "This server requires a signed join ticket from matchmaking or the server browser.".to_string(),
+                    };
+                }
+                let claims = match verify_join_ticket(join_ticket, ctx.ticket_secret, ctx.now_unix) {
+                    Ok(c) => c,
+                    Err(TicketError::Expired) => {
+                        return HandshakeResult::Rejected {
+                            reason: "Join ticket expired. Request a new ticket from matchmaking or the server browser.".to_string(),
+                        };
+                    }
+                    Err(TicketError::NotYetValid) => {
+                        return HandshakeResult::Rejected {
+                            reason: "Join ticket timestamp is ahead of server clock (check NTP sync).".to_string(),
+                        };
+                    }
+                    Err(_) => {
+                        return HandshakeResult::Rejected {
+                            reason: "Invalid join ticket signature or payload.".to_string(),
+                        };
+                    }
+                };
+
+                if claims.server_id != ctx.server_id {
+                    return HandshakeResult::Rejected {
+                        reason: "Join ticket was issued for a different game server.".to_string(),
+                    };
+                }
+
+                if let Some(expected_match_id) = ctx.expected_match_id {
+                    if claims.kind != TicketKind::Matchmade || claims.match_id != expected_match_id {
+                        return HandshakeResult::Rejected {
+                            reason: "Join ticket does not match this server's active match assignment.".to_string(),
+                        };
+                    }
+                    if let Some(expected_accounts) = ctx.expected_accounts
+                        && !expected_accounts.iter().any(|id| id == &claims.account_id)
+                    {
+                        return HandshakeResult::Rejected {
+                            reason: "Account is not assigned to this match.".to_string(),
+                        };
+                    }
+                } else if !ctx.allow_lobby_tickets
+                    || claims.kind != TicketKind::Lobby
+                    || !claims.match_id.is_empty()
+                {
+                    return HandshakeResult::Rejected {
+                        reason: "Server is not currently accepting lobby join tickets.".to_string(),
+                    };
+                }
+
+                let already_connected = ctx
+                    .connected_account_ids
+                    .iter()
+                    .any(|id| id == &claims.account_id);
+                let name = sanitize_player_name(&claims.display_name, peer_id);
+                (
+                    name,
+                    Some(claims.account_id),
+                    Some(claims.team_hint),
+                    claims.is_guest,
+                    already_connected,
+                )
+            } else {
+                (
+                    sanitize_player_name(raw_name, peer_id),
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+            };
+
+        if active_players >= max_players && !is_duplicate_reconnect {
             return HandshakeResult::Rejected {
                 reason: format!("Server is full ({max_players}/{max_players} players)."),
             };
         }
-
-        let (display_name, account_id, team_hint, is_guest) = if let Some(ctx) = ticket_ctx {
-            if join_ticket.is_empty() {
-                return HandshakeResult::Rejected {
-                    reason: "This server requires a signed join ticket from matchmaking or the server browser.".to_string(),
-                };
-            }
-            let claims = match verify_join_ticket(join_ticket, ctx.ticket_secret, ctx.now_unix) {
-                Ok(c) => c,
-                Err(TicketError::Expired) => {
-                    return HandshakeResult::Rejected {
-                        reason: "Join ticket expired. Request a new ticket from matchmaking or the server browser.".to_string(),
-                    };
-                }
-                Err(TicketError::NotYetValid) => {
-                    return HandshakeResult::Rejected {
-                        reason: "Join ticket timestamp is ahead of server clock (check NTP sync).".to_string(),
-                    };
-                }
-                Err(_) => {
-                    return HandshakeResult::Rejected {
-                        reason: "Invalid join ticket signature or payload.".to_string(),
-                    };
-                }
-            };
-
-            if claims.server_id != ctx.server_id {
-                return HandshakeResult::Rejected {
-                    reason: "Join ticket was issued for a different game server.".to_string(),
-                };
-            }
-
-            if let Some(expected_match_id) = ctx.expected_match_id {
-                if claims.kind != TicketKind::Matchmade || claims.match_id != expected_match_id {
-                    return HandshakeResult::Rejected {
-                        reason: "Join ticket does not match this server's active match assignment.".to_string(),
-                    };
-                }
-                if let Some(expected_accounts) = ctx.expected_accounts
-                    && !expected_accounts.iter().any(|id| id == &claims.account_id)
-                {
-                    return HandshakeResult::Rejected {
-                        reason: "Account is not assigned to this match.".to_string(),
-                    };
-                }
-            } else if !ctx.allow_lobby_tickets
-                || claims.kind != TicketKind::Lobby
-                || !claims.match_id.is_empty()
-            {
-                return HandshakeResult::Rejected {
-                    reason: "Server is not currently accepting lobby join tickets.".to_string(),
-                };
-            }
-
-            let name = sanitize_player_name(&claims.display_name, peer_id);
-            (
-                name,
-                Some(claims.account_id),
-                Some(claims.team_hint),
-                claims.is_guest,
-            )
-        } else {
-            (sanitize_player_name(raw_name, peer_id), None, None, false)
-        };
 
         self.handshake = HandshakeState::Authenticated {
             display_name: display_name.clone(),

@@ -1852,7 +1852,14 @@ impl GameWorld {
                         mode_id,
                     } => {
                         let msg = self.switch_map_and_mode(&map_id, mode_id);
-                        godot_print!("[ControlPlane] Prepared assignment '{match_id}': {msg}");
+                        let prepared_ok = self.active_map_id().eq_ignore_ascii_case(&map_id)
+                            && self.match_ctrl.config().mode_id == mode_id;
+                        godot_print!(
+                            "[ControlPlane] Prepared assignment '{match_id}' (ok={prepared_ok}): {msg}"
+                        );
+                        if let Some(cp) = &mut self.control_plane {
+                            cp.on_assignment_prepared(prepared_ok);
+                        }
                     }
                     ControlPlaneAction::CancelMatch { reason } => {
                         let remote_ids: Vec<i64> = self.peer_guards.keys().copied().collect();

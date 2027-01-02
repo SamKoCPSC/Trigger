@@ -6560,6 +6560,7 @@ msaa_3d = 16x
             server_id: "srv-1",
             expected_match_id: Some("m_100"),
             expected_accounts: Some(&expected_accounts),
+            connected_account_ids: &[],
             allow_lobby_tickets: true,
             now_unix: 2_010,
         };
@@ -6608,12 +6609,44 @@ msaa_3d = 16x
             }
         );
 
+        // H6: Full server (2/2) still accepts duplicate-account reconnect when account is already connected
+        let connected = vec!["acc_1".to_string(), "acc_2".to_string()];
+        let full_ctx = TicketValidationContext {
+            connected_account_ids: &connected,
+            ..ctx
+        };
+        let mut g_dup = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        assert!(matches!(
+            g_dup.handle_hello(9, PROTOCOL_VERSION, 64, hash, "Alice", &mm_token, 2, 2, 64, hash, Some(&full_ctx)),
+            HandshakeResult::Accepted { account_id: Some(ref id), .. } if id == "acc_1"
+        ));
+        let mut g_full_new = PeerGuard::new(0, PeerGuardConfig::DEFAULT);
+        let acc3_token = sign_join_ticket(
+            &JoinTicketClaims {
+                account_id: "acc_3".to_string(),
+                ..mm_claims.clone()
+            },
+            secret,
+        )
+        .unwrap();
+        let expected_3 = vec!["acc_1".to_string(), "acc_2".to_string(), "acc_3".to_string()];
+        let full_ctx3 = TicketValidationContext {
+            expected_accounts: Some(&expected_3),
+            connected_account_ids: &connected,
+            ..ctx
+        };
+        assert!(matches!(
+            g_full_new.handle_hello(10, PROTOCOL_VERSION, 64, hash, "C", &acc3_token, 2, 2, 64, hash, Some(&full_ctx3)),
+            HandshakeResult::Rejected { reason } if reason.contains("Server is full")
+        ));
+
         // Open public lobby server (no active match) accepts Lobby ticket and rejects Matchmade ticket
         let lobby_ctx = TicketValidationContext {
             ticket_secret: secret,
             server_id: "srv-1",
             expected_match_id: None,
             expected_accounts: None,
+            connected_account_ids: &[],
             allow_lobby_tickets: true,
             now_unix: 2_010,
         };
@@ -6699,6 +6732,25 @@ msaa_3d = 16x
                 reason: MatchEndReason::Forfeit,
             }
         );
+
+        // H3: Both players disconnect and their graces expire simultaneously -> EnteredPostMatch(Draw, Forfeit)
+        let mut mc3 = MatchController::for_mode(cfg, 1);
+        mc3.add_peer_with_team(10, PeerRole::Active, TEAM_FFA);
+        mc3.add_peer_with_team(20, PeerRole::Active, TEAM_FFA);
+        mc3.set_peer_ready(10, true);
+        mc3.set_peer_ready(20, true);
+        mc3.step_tick();
+        mc3.step_tick();
+        assert_eq!(mc3.set_pending_reconnect_slots(2), MatchTransition::None);
+        assert_eq!(mc3.remove_peer(10), MatchTransition::None);
+        assert_eq!(mc3.remove_peer(20), MatchTransition::None);
+        assert_eq!(
+            mc3.set_pending_reconnect_slots(0),
+            MatchTransition::EnteredPostMatch {
+                outcome: MatchOutcome::Draw,
+                reason: MatchEndReason::Forfeit,
+            }
+        );
     }
 
     #[test]
@@ -6734,7 +6786,7 @@ msaa_3d = 16x
         assert_eq!(parsed, sc);
         assert_eq!(AdminCommand::parse("drain").unwrap(), AdminCommand::Drain);
 
-        // UserSettings backend_url round-trip and plaintext non-loopback HTTP detector
+        // UserSettings backend_url round-trip and plaintext non-loopback HTTP detector (including M2 edge cases)
         let us = UserSettings {
             backend_url: "https://play.triggerfps.net/".to_string(),
             ..UserSettings::default()
@@ -6744,9 +6796,12 @@ msaa_3d = 16x
         assert_eq!(us_rt.backend_url, "https://play.triggerfps.net");
         assert!(!is_insecure_non_loopback_http("https://play.triggerfps.net"));
         assert!(!is_insecure_non_loopback_http("http://127.0.0.1:8080"));
+        assert!(!is_insecure_non_loopback_http("http://127.0.0.2:8080"));
         assert!(!is_insecure_non_loopback_http("http://localhost:8080"));
         assert!(!is_insecure_non_loopback_http("http://[::1]:8080"));
         assert!(is_insecure_non_loopback_http("http://203.0.113.5:8080"));
         assert!(is_insecure_non_loopback_http("http://play.triggerfps.net"));
+        assert!(is_insecure_non_loopback_http("http://127.evil.com:8080"));
+        assert!(is_insecure_non_loopback_http("HTTP://play.triggerfps.net"));
     }
 }
